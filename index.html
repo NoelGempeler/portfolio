@@ -47,6 +47,14 @@
         touch-action: none;
       }
 
+      :root {
+        --neo-yellow: #eaff00;
+        /* Integer px so 1px rules stay crisp (no subpixel double-thickness) */
+        --chrome-bar-h: 30px;
+        --chrome-rule: 1px solid #ffffff;
+        --ticker-outline: 1px solid #111111;
+      }
+
       html,
       body {
         margin: 0;
@@ -64,6 +72,170 @@
         /* FIX 2: prevent horizontal navigation swipe on iOS Safari */
         overscroll-behavior-x: none;
         touch-action: none;
+      }
+
+      /* Outermost project tickers — neo yellow bands at the screen edges */
+      .edge-ticker {
+        position: fixed;
+        left: 0;
+        right: 0;
+        height: var(--chrome-bar-h);
+        z-index: 10020;
+        background: var(--neo-yellow);
+        color: #111111;
+        overflow: hidden;
+        pointer-events: none;
+        display: flex;
+        align-items: center;
+        /* border-box: outline borders sit on the bar edge; titles center in the yellow fill */
+        box-sizing: border-box;
+        border: none;
+        /* Same type size as .nav-text */
+        font-size: 1rem;
+        font-family: "Programme", sans-serif;
+        line-height: 1;
+        letter-spacing: 0;
+        text-transform: none;
+      }
+
+      .edge-ticker-top {
+        top: 0;
+        /* Transparent top border matches bottom ticker’s 2px chrome so text centers the same */
+        border-top: 1px solid transparent;
+        border-bottom: var(--ticker-outline);
+      }
+
+      .edge-ticker-bottom {
+        bottom: 0;
+        /* Outline = real top + bottom borders of the yellow bar */
+        border-top: var(--ticker-outline);
+        border-bottom: var(--ticker-outline);
+      }
+
+      .edge-ticker-track {
+        display: flex;
+        align-items: center;
+        height: auto;
+        width: max-content;
+        white-space: nowrap;
+        will-change: transform;
+      }
+
+      .edge-ticker-top .edge-ticker-track {
+        animation: edge-ticker-left 48s linear infinite;
+      }
+
+      .edge-ticker-bottom .edge-ticker-track {
+        animation: edge-ticker-right 48s linear infinite;
+      }
+
+      .edge-ticker-group {
+        display: flex;
+        flex-shrink: 0;
+        align-items: center;
+        height: auto;
+      }
+
+      .edge-ticker-item {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: auto;
+        padding: 0 0.85rem;
+        gap: 0.85rem;
+        margin: 0;
+        border: none;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        letter-spacing: inherit;
+        text-transform: inherit;
+        line-height: 1;
+        text-decoration: none;
+        /* Parent ticker is pointer-events: none — re-enable on names only */
+        pointer-events: auto;
+        cursor: none !important;
+        appearance: none;
+        -webkit-appearance: none;
+      }
+
+      .edge-ticker-item:hover {
+        opacity: 0.55;
+      }
+
+      .edge-ticker-name {
+        text-decoration: underline;
+        text-underline-offset: 0.12em;
+      }
+
+      /* Empty beat between project runs — promo centered in the silence */
+      .edge-ticker-pause {
+        display: inline-flex;
+        flex-shrink: 0;
+        align-items: center;
+        justify-content: center;
+        width: min(52vw, 28rem);
+        min-width: 16rem;
+        padding: 0;
+        pointer-events: none;
+      }
+
+      .edge-ticker-promo {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        white-space: nowrap;
+        pointer-events: none;
+      }
+
+      .edge-ticker-promo-label {
+        text-decoration: none;
+      }
+
+      a.edge-ticker-insta {
+        color: inherit;
+        text-decoration: underline;
+        text-underline-offset: 0.12em;
+        pointer-events: auto;
+        cursor: none !important;
+      }
+
+      .edge-ticker-deco {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 1em;
+        line-height: 1;
+        font-size: 1em;
+        opacity: 0.7;
+        font-weight: 400;
+        overflow: hidden;
+        pointer-events: none;
+        text-decoration: none;
+      }
+
+      @keyframes edge-ticker-left {
+        from {
+          transform: translateX(0);
+        }
+        to {
+          transform: translateX(-50%);
+        }
+      }
+
+      @keyframes edge-ticker-right {
+        from {
+          transform: translateX(-50%);
+        }
+        to {
+          transform: translateX(0);
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .edge-ticker-track {
+          animation: none !important;
+        }
       }
 
       *,
@@ -226,18 +398,23 @@
 
       nav {
         position: fixed;
-        top: 5px;
-        left: 5px;
-        right: 5px;
-        padding: 0;
+        top: var(--chrome-bar-h);
+        left: 0;
+        right: 0;
+        height: var(--chrome-bar-h);
+        padding: 0 5px;
         z-index: 9999;
         color: #ffffff;
         mix-blend-mode: difference;
         display: flex;
         gap: 4rem;
-        align-items: baseline;
+        align-items: center;
         justify-content: flex-start;
         transition: all 0.5s ease;
+        box-sizing: border-box;
+        /* Outline = real bottom border of the nav bar */
+        border: none;
+        border-bottom: 1px solid #ffffff;
       }
 
       #nav-home span {
@@ -260,7 +437,7 @@
         nav {
           display: flex;
           flex-wrap: nowrap;
-          align-items: baseline;
+          align-items: center;
           justify-content: flex-start;
           gap: 1.25rem;
           overflow-x: auto;
@@ -355,10 +532,13 @@
         color: #fff;
         padding: 0 6px;
         font-size: 1rem;
+        line-height: 1;
         mix-blend-mode: normal;
         user-select: none;
         z-index: 0;
-        align-self: baseline;
+        align-self: center;
+        align-items: center;
+        box-sizing: border-box;
       }
 
       #nav-scale .front {
@@ -457,7 +637,8 @@
 
       footer {
         position: fixed;
-        bottom: 5px;
+        /* Sit on the bottom yellow slider’s top outline */
+        bottom: var(--chrome-bar-h);
         left: 5px;
         right: 5px;
         z-index: 9999;
@@ -466,6 +647,39 @@
         mix-blend-mode: difference;
         font-size: 1rem;
         line-height: 1.2;
+        box-sizing: border-box;
+      }
+
+      /* Caption field between top outline and yellow slider — text centered in the pad */
+      body.zoomed-active footer,
+      body.about-active footer {
+        left: 0;
+        right: 0;
+        padding: 8px 5px;
+        border-top: 1px solid #ffffff;
+      }
+
+      body.zoomed-active footer::before,
+      body.about-active footer::before {
+        display: none;
+      }
+
+      /* Desktop about: same caption chrome as projects — hide the old overlay copy */
+      @media (min-width: 801px) {
+        body.about-active .about-bottom-text {
+          display: none;
+        }
+      }
+
+      /* Mobile about keeps the scrollable bio over the scan */
+      @media (max-width: 800px) {
+        body.about-active footer {
+          border-top: none;
+          padding: 0;
+        }
+        body.about-active #footer-text {
+          display: none;
+        }
       }
 
       #footer-text {
@@ -684,20 +898,23 @@
         background-color: black;
       }
 
-      /* ARCHIVE: contain videos; mismatched ratios get a black letterbox + 5px inset */
+      /* ARCHIVE: contain videos; mismatched ratios get a white letterbox + 5px inset */
+      .trail-image[data-project-id="experimente"] {
+        background-color: #ffffff;
+      }
       .trail-image[data-project-id="experimente"] video.slide-image {
         height: 100% !important;
         top: 0 !important;
         object-fit: contain !important;
-        background-color: #000000;
+        background-color: #ffffff;
       }
       .trail-image.has-framed-video {
-        background-color: #000000;
+        background-color: #ffffff;
       }
       .trail-image video.slide-video-framed {
         box-sizing: border-box;
-        border: 5px solid #000000 !important;
-        background-color: #000000 !important;
+        border: 5px solid #ffffff !important;
+        background-color: #ffffff !important;
         object-fit: contain !important;
         height: 100% !important;
         width: 100% !important;
@@ -795,17 +1012,238 @@
         pointer-events: auto;
       }
 
+      /* While a project page is open, never show leftover trail tiles under it */
+      body.zoomed-active
+        #canvas
+        > .trail-image:not(.zoomed):not(.neighbor-sideways):not(.from-ticker) {
+        opacity: 0 !important;
+        visibility: hidden !important;
+        pointer-events: none !important;
+      }
+
+      /* Linked accordion strip: all project columns share the chrome width */
+      #neighbor-rails {
+        position: fixed;
+        inset: 0;
+        z-index: 4800;
+        pointer-events: none;
+        display: none;
+      }
+
+      body.zoomed-active.neighbor-rails-visible:not(.about-active)
+        #neighbor-rails {
+        display: block;
+      }
+
+      @media (max-width: 800px) {
+        #neighbor-rails {
+          display: none !important;
+        }
+      }
+
+      .neighbor-rail {
+        position: fixed;
+        overflow: hidden;
+        pointer-events: none;
+        transition:
+          top 0.34s cubic-bezier(0.45, 0, 0.2, 1),
+          height 0.34s cubic-bezier(0.45, 0, 0.2, 1),
+          left 0.9s cubic-bezier(0.45, 0, 0.2, 1),
+          width 1s cubic-bezier(0.45, 0, 0.2, 1);
+      }
+
+      .neighbor-rail.no-transition,
+      .neighbor-rail.no-transition .neighbor-cover {
+        transition: none !important;
+      }
+
+      .neighbor-cover {
+        position: absolute;
+        top: 0;
+        margin: 0;
+        padding: 0;
+        border: none;
+        box-sizing: border-box;
+        overflow: hidden;
+        background: transparent;
+        pointer-events: auto;
+        cursor: none !important;
+        appearance: none;
+        -webkit-appearance: none;
+        transition:
+          left 1s cubic-bezier(0.45, 0, 0.2, 1),
+          width 1s cubic-bezier(0.45, 0, 0.2, 1),
+          top 0.34s cubic-bezier(0.45, 0, 0.2, 1),
+          height 0.34s cubic-bezier(0.45, 0, 0.2, 1);
+      }
+
+      /* Divider on shared column edges (inset so overflow:hidden doesn't clip) */
+      .neighbor-cover:not(.is-open-slot):not(:last-child)::after {
+        content: "";
+        position: absolute;
+        top: 0;
+        right: 0;
+        width: 1px;
+        height: 100%;
+        background: rgba(17, 17, 17, 0.85);
+        pointer-events: none;
+        z-index: 5;
+      }
+
+      .neighbor-cover:first-child:not(.is-open-slot)::before {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 1px;
+        height: 100%;
+        background: rgba(17, 17, 17, 0.85);
+        pointer-events: none;
+        z-index: 5;
+      }
+
+      .neighbor-cover:hover img {
+        opacity: 0.28;
+        filter: grayscale(1) brightness(1.08);
+      }
+
+      .neighbor-cover.is-open-slot {
+        /* Open project lives in the trail-image above this slot */
+        background: transparent;
+        pointer-events: none;
+      }
+
+      .neighbor-cover.is-before-open::after {
+        /* Shared edge drawn by the open project strip */
+        display: none;
+      }
+
+      .neighbor-cover.is-open-slot img {
+        opacity: 0;
+      }
+
+      .neighbor-cover img {
+        display: block;
+        width: 100%;
+        height: 100%;
+        object-fit: fill;
+        object-position: center;
+        pointer-events: none;
+        -webkit-user-drag: none;
+        filter: grayscale(1);
+        opacity: 0.14;
+        transition:
+          filter 0.2s ease,
+          opacity 0.2s ease;
+      }
+
+      .neighbor-cover-blank {
+        background: transparent;
+      }
+
+      .neighbor-cover-blank.is-open-slot {
+        background: transparent;
+      }
+
+      /* Waiting for media: never flash page white / ARCHIVE white under empty box */
+      .trail-image.neighbor-sideways.media-pending,
+      .trail-image.neighbor-sideways.media-pending[data-project-id="experimente"] {
+        background-color: transparent !important;
+      }
+
+      /* Open project pinned into the accordion open slot (sideways only) */
+      .trail-image.neighbor-sideways {
+        position: fixed !important;
+        transform: none !important;
+        margin: 0 !important;
+        z-index: 5000;
+        pointer-events: auto !important;
+        /* Width/left = horizontal morph; top/height = caption band (synced with footer) */
+        transition:
+          left 1s cubic-bezier(0.45, 0, 0.2, 1),
+          width 1s cubic-bezier(0.45, 0, 0.2, 1),
+          top 0.34s cubic-bezier(0.45, 0, 0.2, 1),
+          height 0.34s cubic-bezier(0.45, 0, 0.2, 1),
+          opacity 1s cubic-bezier(0.45, 0, 0.2, 1),
+          filter 1s cubic-bezier(0.45, 0, 0.2, 1) !important;
+      }
+
+      /* Open column edges (inset — trail-image overflow:hidden clips negatives) */
+      .trail-image.neighbor-sideways::before,
+      .trail-image.neighbor-sideways::after {
+        content: "";
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        width: 1px;
+        background: rgba(17, 17, 17, 0.85);
+        z-index: 30;
+        pointer-events: none;
+      }
+
+      .trail-image.neighbor-sideways::before {
+        left: 0;
+      }
+
+      .trail-image.neighbor-sideways::after {
+        right: 0;
+      }
+
+      .trail-image.neighbor-sideways .slide-image,
+      .trail-image.neighbor-sideways video.slide-image {
+        /* Keep fill while sideways — switching fill→cover after land caused a size jump */
+        object-fit: fill !important;
+        height: 100% !important;
+        width: 100% !important;
+        top: 0 !important;
+        left: 0 !important;
+      }
+
+      .trail-image.neighbor-sideways.is-opening {
+        transition:
+          left 1s cubic-bezier(0.45, 0, 0.2, 1),
+          width 1s cubic-bezier(0.45, 0, 0.2, 1),
+          top 0.34s cubic-bezier(0.45, 0, 0.2, 1),
+          height 0.34s cubic-bezier(0.45, 0, 0.2, 1),
+          opacity 1s cubic-bezier(0.45, 0, 0.2, 1),
+          filter 1s cubic-bezier(0.45, 0, 0.2, 1) !important;
+      }
+
+      .trail-image.neighbor-sideways.is-closing {
+        /* Opacity/filter match the shrink so unselected fade isn’t a snap */
+        transition:
+          left 1s cubic-bezier(0.45, 0, 0.2, 1),
+          width 1s cubic-bezier(0.45, 0, 0.2, 1),
+          top 0.34s cubic-bezier(0.45, 0, 0.2, 1),
+          height 0.34s cubic-bezier(0.45, 0, 0.2, 1),
+          opacity 1s cubic-bezier(0.45, 0, 0.2, 1),
+          filter 1s cubic-bezier(0.45, 0, 0.2, 1) !important;
+      }
+
+      /* While a slide is swapping, freeze accordion geometry transitions */
+      .trail-image.neighbor-sideways.slide-swapping {
+        transition: none !important;
+      }
+
+      .animate-enter-right,
+      .animate-enter-left {
+        z-index: 2;
+      }
+      .animate-exit-left,
+      .animate-exit-right {
+        z-index: 1;
+      }
       .animate-enter-right {
-        animation: slideInRight 0.5s cubic-bezier(0.25, 1, 0.5, 1) forwards;
+        animation: slideInRight 0.85s cubic-bezier(0.25, 1, 0.5, 1) forwards;
       }
       .animate-exit-left {
-        animation: slideOutLeft 0.5s cubic-bezier(0.25, 1, 0.5, 1) forwards;
+        animation: slideOutLeft 0.85s cubic-bezier(0.25, 1, 0.5, 1) forwards;
       }
       .animate-enter-left {
-        animation: slideInLeft 0.5s cubic-bezier(0.25, 1, 0.5, 1) forwards;
+        animation: slideInLeft 0.85s cubic-bezier(0.25, 1, 0.5, 1) forwards;
       }
       .animate-exit-right {
-        animation: slideOutRight 0.5s cubic-bezier(0.25, 1, 0.5, 1) forwards;
+        animation: slideOutRight 0.85s cubic-bezier(0.25, 1, 0.5, 1) forwards;
       }
 
       @keyframes slideInRight {
@@ -1048,6 +1486,14 @@
 
     <div id="custom-cursor">+</div>
 
+    <div
+      class="edge-ticker edge-ticker-top"
+      id="edge-ticker-top"
+      aria-hidden="true"
+    >
+      <div class="edge-ticker-track"></div>
+    </div>
+
     <nav>
       <div id="nav-home" class="nav-text">
         <span class="char-g">g</span><span class="char-other">i</span
@@ -1082,9 +1528,21 @@
 
     <div id="scale-hint-glow" aria-hidden="true"></div>
 
+    <div id="neighbor-rails" aria-hidden="true">
+      <div class="neighbor-rail" id="neighbor-rail-strip"></div>
+    </div>
+
     <footer>
       <div id="footer-text"></div>
     </footer>
+
+    <div
+      class="edge-ticker edge-ticker-bottom"
+      id="edge-ticker-bottom"
+      aria-hidden="true"
+    >
+      <div class="edge-ticker-track"></div>
+    </div>
 
     <div id="about-page">
       <div class="about-blend">

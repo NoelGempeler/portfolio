@@ -383,6 +383,8 @@ const state = {
   hasMoved: false,
   isZoomed: false,
   zoomedElement: null,
+  /** Accordion strip only when opened from the edge ticker sliders */
+  accordionMode: false,
   currentGalleryIndex: 0,
   currentSlideIndex: 0,
   isAnimating: false,
@@ -709,7 +711,10 @@ const checkMobile = () => {
 };
 checkMobile();
 activateWelcomeCursor();
-window.addEventListener("resize", checkMobile);
+window.addEventListener("resize", () => {
+  checkMobile();
+  if (state.isZoomed && !state.isMobile) layoutNeighborRails();
+});
 
 function preloadAllCovers() {
   let loadedCount = 0;
@@ -952,6 +957,106 @@ const resetInfo = () => {
   if (footerText) footerText.innerText = "";
 };
 
+/** Wait helper for staged accordion motion. */
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Accordion geometry ease duration (keep in sync with CSS). */
+const ACCORDION_MOVE_MS = 1000;
+const ACCORDION_BAND_MS = 340;
+const ACCORDION_INTRO_MS = 900;
+const ACCORDION_BAND_EASE = "cubic-bezier(0.45, 0, 0.2, 1)";
+
+/**
+ * Apply target caption and ease footer (+ accordion band when it exists) together.
+ * @param {number} galleryIndex
+ * @param {number} openIndex currently-open column during band resize
+ * @param {{ layoutBand?: boolean }} [options]
+ */
+function settleCaptionForGallery(
+  galleryIndex,
+  openIndex = galleryIndex,
+  options = {},
+) {
+  const { layoutBand = true } = options;
+  const hasBand =
+    layoutBand && !!neighborRailStrip?.querySelector(".neighbor-cover");
+
+  return new Promise((resolve) => {
+    document.body.classList.add("zoomed-active");
+    if (!footerEl || !footerText) {
+      updateInfo(galleryIndex + 1);
+      resolve(0);
+      return;
+    }
+
+    const frame = getChromeFrame();
+    const startFooterH = footerEl.getBoundingClientRect().height;
+    const startFooterTop = footerEl.getBoundingClientRect().top;
+    const startBounds = {
+      top: frame.top,
+      bottom: startFooterTop,
+      left: frame.left,
+      right: frame.right,
+    };
+
+    // Measure end caption size
+    updateInfo(galleryIndex + 1);
+    void footerEl.offsetHeight;
+    const endFooterH = footerEl.getBoundingClientRect().height;
+    const endFooterTop = footerEl.getBoundingClientRect().top;
+    const endBounds = {
+      top: frame.top,
+      bottom: endFooterTop,
+      left: frame.left,
+      right: frame.right,
+    };
+
+    const heightDelta = Math.abs(endFooterH - startFooterH);
+    if (heightDelta < 1) {
+      if (hasBand) applyAccordionLayout(openIndex, "natural", true, endBounds);
+      resolve(endFooterH);
+      return;
+    }
+
+    // Lock footer at start height (new copy already in), keep strip attached
+    footerEl.style.overflow = "hidden";
+    footerEl.style.transition = "none";
+    footerEl.style.height = `${startFooterH}px`;
+    void footerEl.offsetHeight;
+
+    if (hasBand) {
+      neighborRailStrip?.classList.add("no-transition");
+      state.zoomedElement?.classList.add("no-transition");
+      applyAccordionLayout(openIndex, "natural", true, startBounds);
+      void neighborRailStrip?.offsetWidth;
+      neighborRailStrip?.classList.remove("no-transition");
+      state.zoomedElement?.classList.remove("no-transition");
+    }
+
+    footerEl.style.transition = `height ${ACCORDION_BAND_MS}ms ${ACCORDION_BAND_EASE}`;
+
+    requestAnimationFrame(() => {
+      footerEl.style.height = `${endFooterH}px`;
+      if (hasBand) applyAccordionLayout(openIndex, "natural", true, endBounds);
+
+      setTimeout(() => {
+        footerEl.style.transition = "";
+        footerEl.style.height = "";
+        footerEl.style.overflow = "";
+        // Let auto-height settle before anything measures the band again
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            if (hasBand) applyAccordionLayout(openIndex, "natural", true);
+            resolve(endFooterH);
+          });
+        });
+      }, ACCORDION_BAND_MS + 30);
+    });
+  });
+}
+
 let swipeTimer = null;
 
 function startSwipeHintTimer() {
@@ -998,20 +1103,85 @@ const resetTrail = ({ respawn = true } = {}) => {
   }
 };
 
+/**
+ * Content-facing edges of the chrome frame, measured from live layout.
+ * top    = outer bottom of nav (its real border-bottom outline)
+ * bottom = outer top of #edge-ticker-bottom (its real border-top outline)
+ */
+function getChromeFrame() {
+  const topTicker = document.getElementById("edge-ticker-top");
+  const bottomTicker = document.getElementById("edge-ticker-bottom");
+  const nav = document.querySelector("nav");
+
+  let top = 0;
+  if (nav) top = nav.getBoundingClientRect().bottom;
+  else if (topTicker) top = topTicker.getBoundingClientRect().bottom;
+
+  let bottom = window.innerHeight;
+  if (bottomTicker) bottom = bottomTicker.getBoundingClientRect().top;
+
+  return {
+    top,
+    bottom,
+    left: 0,
+    right: window.innerWidth,
+  };
+}
+
+/** Safe content rect inside the chrome frame (+ caption when open). */
+function getChromeInsets() {
+  const frame = getChromeFrame();
+  let { top, bottom, left, right } = frame;
+
+  // Caption sits on the bottom slider outline and grows upward
+  if (footerEl) {
+    const fr = footerEl.getBoundingClientRect();
+    if (fr.height > 1 && fr.top < bottom) bottom = fr.top;
+  }
+
+  return { top, bottom, left, right };
+}
+
+/** Clamp a trail-box center so the full scaled box stays inside the chrome frame. */
+function clampTrailCenter(x, y, boxW, boxH, scale = 1) {
+  const halfW = (boxW * scale) / 2;
+  const halfH = (boxH * scale) / 2;
+  const inset = getChromeInsets();
+  const minX = inset.left + halfW;
+  const maxX = Math.max(minX, inset.right - halfW);
+  const minY = inset.top + halfH;
+  const maxY = Math.max(minY, inset.bottom - halfH);
+  return {
+    x: clamp(x, minX, maxX),
+    y: clamp(y, minY, maxY),
+  };
+}
+
+/** Zoom/scale fit box — between nav rule and caption/footer (exact chrome edges). */
+function getZoomFitBounds() {
+  const inset = getChromeInsets();
+  return {
+    top: inset.top,
+    bottom: inset.bottom,
+    left: inset.left,
+    right: inset.right,
+  };
+}
+
 function getMobileLayoutBounds() {
   const boxW = CONFIG.mobileBoxWidth;
   const boxH = CONFIG.mobileBoxHeight;
-  const footerRect = footerEl.getBoundingClientRect();
+  const scale = CONFIG.mobileScale || 1;
+  const inset = getChromeInsets();
+  const halfW = (boxW * scale) / 2;
+  const halfH = (boxH * scale) / 2;
   return {
     boxW,
     boxH,
-    minX: boxW / 2 + 10,
-    maxX: Math.max(boxW / 2 + 11, window.innerWidth - boxW / 2 - 10),
-    minY: CONFIG.navZoneHeight + boxH / 2,
-    maxY: Math.max(
-      CONFIG.navZoneHeight + boxH / 2 + 1,
-      footerRect.top - boxH / 2 - 10,
-    ),
+    minX: inset.left + halfW,
+    maxX: Math.max(inset.left + halfW, inset.right - halfW),
+    minY: inset.top + halfH,
+    maxY: Math.max(inset.top + halfH, inset.bottom - halfH),
   };
 }
 
@@ -1271,7 +1441,7 @@ function loadMedia(
   className = "slide-image",
   options = {},
 ) {
-  const { allowVideo = true, objectFit } = options;
+  const { allowVideo = true, objectFit, deferPlay = false } = options;
   const projectId = container?.dataset?.projectId;
   const fit =
     objectFit ||
@@ -1290,7 +1460,7 @@ function loadMedia(
       vid.className = className;
       vid.muted = true;
       vid.loop = true;
-      vid.autoplay = true;
+      vid.autoplay = !deferPlay;
       vid.playsInline = true;
       vid.preload = state.isMobile ? "metadata" : "auto";
       if (fit === "fill") {
@@ -1299,11 +1469,11 @@ function loadMedia(
         vid.style.top = "0";
         vid.style.backgroundColor = "transparent";
       } else if (projectId === "experimente") {
-        // ARCHIVE: never crop; if aspect doesn't match, black letterbox + 5px inset
+        // ARCHIVE: never crop; if aspect doesn't match, white letterbox + 5px inset
         vid.style.objectFit = "contain";
         vid.style.height = "100%";
         vid.style.top = "0";
-        vid.style.backgroundColor = "#000000";
+        vid.style.backgroundColor = "#ffffff";
       } else if (
         fit === "cover" ||
         className.includes("fill") ||
@@ -1316,6 +1486,9 @@ function loadMedia(
 
       const frameArchiveVideoIfNeeded = () => {
         if (projectId !== "experimente") return;
+        // Accordion sideways slot already sizes the frame — framing inset
+        // after open looked like a late size jump
+        if (container.classList.contains("neighbor-sideways")) return;
         const vw = vid.videoWidth || 0;
         const vh = vid.videoHeight || 0;
         if (!vw || !vh) return;
@@ -1340,12 +1513,21 @@ function loadMedia(
         frameArchiveVideoIfNeeded();
         container.appendChild(vid);
         vid.muted = true;
-        vid
-          .play()
-          .then(() => {
-            applyVideoSound(vid);
-          })
-          .catch(() => {});
+        if (deferPlay) {
+          // Accordion open: hold on first frame until the morph lands
+          try {
+            vid.pause();
+            if (vid.currentTime > 0.05) vid.currentTime = 0;
+          } catch (_) {}
+          vid.dataset.deferPlay = "1";
+        } else {
+          vid
+            .play()
+            .then(() => {
+              applyVideoSound(vid);
+            })
+            .catch(() => {});
+        }
         if (onSuccess) onSuccess(vid);
       };
 
@@ -1410,12 +1592,20 @@ function loadMedia(
         vidRot.onloadeddata = () => {
           container.appendChild(vidRot);
           vidRot.muted = true;
-          vidRot
-            .play()
-            .then(() => {
-              applyVideoSound(vidRot);
-            })
-            .catch(() => {});
+          if (deferPlay) {
+            try {
+              vidRot.pause();
+              if (vidRot.currentTime > 0.05) vidRot.currentTime = 0;
+            } catch (_) {}
+            vidRot.dataset.deferPlay = "1";
+          } else {
+            vidRot
+              .play()
+              .then(() => {
+                applyVideoSound(vidRot);
+              })
+              .catch(() => {});
+          }
           if (onSuccess) onSuccess(vidRot);
         };
 
@@ -1431,10 +1621,14 @@ function loadMedia(
   img.src = src;
 }
 
+/** Same caption-chrome concept as project pages (specs prefix + body). */
+const ABOUT_CAPTION = `<span class='caption-specs'>Noel Giger<span class='spec-sep'>|</span>2005<span class='spec-sep'>|</span></span>I'm a designer based in Lucern Switzerland. My practice is shaped by curiosity and my love to experiment with new technologies. I see design not only as a craft, but as a tool for dialogue and reflection. I'm fascinated by how visual language can amplify underrepresented voices, provoke thought, or make people aware of the structures that surround them. I'm always hungry for a new Project and looking forwad to new experiences.`;
+
 navAbout.addEventListener("click", () => {
-  resetInfo();
   clearTrailBurstParticles();
   clearScaleHint();
+  clearNeighborRails();
+  state.accordionMode = false;
   if (state.isZoomed) {
     state.isZoomed = false;
     state.zoomedElement = null;
@@ -1445,6 +1639,9 @@ navAbout.addEventListener("click", () => {
   if (gridView) gridView.classList.remove("active");
   state.aboutActive = true;
   document.body.classList.add("about-active");
+  // Desktop: about copy lives in the project caption field
+  if (footerText) footerText.innerHTML = ABOUT_CAPTION;
+  if (navCenter) navCenter.innerText = "about";
   navAbout.style.visibility = "hidden";
   navHome.classList.add("g-mode");
   setTimeout(() => {
@@ -1461,6 +1658,7 @@ navHome.addEventListener("click", (e) => {
   if (state.aboutActive) {
     state.aboutActive = false;
     aboutPage.style.opacity = "0";
+    resetInfo();
     setTimeout(() => {
       aboutPage.classList.remove("active");
       canvas.classList.remove("hidden-canvas");
@@ -1505,18 +1703,19 @@ navScale.addEventListener("click", () => {
 function canScaleFurther(el) {
   if (!el) return false;
   const rect = el.getBoundingClientRect();
-  const footerRect = footerEl.getBoundingClientRect();
-  const limitBottom = footerRect.top - 4;
+  const bounds = getZoomFitBounds();
   const fillsH =
-    Math.abs(rect.top) < 2 && Math.abs(rect.bottom - limitBottom) < 2;
+    Math.abs(rect.top - bounds.top) < 2 &&
+    Math.abs(rect.bottom - bounds.bottom) < 2;
   const fillsW =
-    Math.abs(rect.left) < 2 && Math.abs(rect.right - window.innerWidth) < 2;
+    Math.abs(rect.left - bounds.left) < 2 &&
+    Math.abs(rect.right - bounds.right) < 2;
   if (fillsH || fillsW) return false;
   const room = Math.max(
-    rect.top,
-    limitBottom - rect.bottom,
-    rect.left,
-    window.innerWidth - rect.right,
+    rect.top - bounds.top,
+    bounds.bottom - rect.bottom,
+    rect.left - bounds.left,
+    bounds.right - rect.right,
   );
   return room > 6;
 }
@@ -1581,33 +1780,39 @@ function isScaleButtonCoveredByImage() {
   );
 }
 
-function getFooterTextRect() {
-  if (!footerText) return null;
-  const r = footerText.getBoundingClientRect();
-  if (r.width < 2 || r.height < 2) return null;
-  return {
-    left: r.left,
-    top: r.top,
-    right: r.right,
-    bottom: r.bottom,
-  };
+/**
+ * Floor for emoji bounce: caption/text top border when a project (or about) is open,
+ * otherwise the bottom yellow slider’s top outline.
+ */
+function getBottomChromeFloorY() {
+  return getChromeInsets().bottom;
+}
+
+/** Outer bottom of the nav’s border-bottom outline. */
+function getTopChromeCeilingY() {
+  return getChromeFrame().top;
 }
 
 /**
  * Scale-emoji physics:
- * - Bounce off the open project + caption text + screen walls
- * - Do NOT vanish just because you hit scale — only disappear when two
- *   opposing forces crush the emoji (e.g. image bottom vs text top)
+ * - Bounce off the open project + exact chrome borders + walls
+ * - Floor/ceiling use measured glyph radius against measured rule edges
+ * - Crush only when two opposing forces meet (image vs that border)
  */
-function updateScaleParticlePhysics(p, textRect, bounce, w) {
+function updateScaleParticlePhysics(p, bounce, w) {
   if (p.crushed) return false;
 
-  const r = Math.max(2, p.r * 0.72);
+  // Exact visual radius for chrome; slightly smaller only vs the project AABB
+  const rChrome = p.r;
+  const rBox = Math.max(2, p.r * 0.72);
   let hit = false;
   let forceFromAbove = false; // ceiling pushing down
   let forceFromBelow = false; // floor pushing up
+  const floorY = getBottomChromeFloorY();
+  const ceilingY = getTopChromeCeilingY();
 
   const resolveBox = (box) => {
+    const r = rBox;
     const nearestX = Math.max(box.left, Math.min(p.x, box.right));
     const nearestY = Math.max(box.top, Math.min(p.y, box.bottom));
     let dx = p.x - nearestX;
@@ -1657,22 +1862,19 @@ function updateScaleParticlePhysics(p, textRect, bounce, w) {
     if (zr.width > 2 && zr.height > 2) resolveBox(zr);
   }
 
-  // Caption text = floor
-  if (textRect) {
-    const onTextX = p.x >= textRect.left && p.x <= textRect.right;
-    if (onTextX && p.y + p.r >= textRect.top && p.y < textRect.top + r * 2.5) {
-      p.y = textRect.top - r;
-      if (p.vy > 0) p.vy = -Math.abs(p.vy) * bounce;
-      if (Math.abs(p.vy) < 0.8) p.vy = 0;
-      p.vx *= 0.92;
-      forceFromBelow = true;
-      hit = true;
-    }
+  // Floor = caption text border when open, else bottom yellow slider outline
+  if (p.y + rChrome >= floorY) {
+    p.y = floorY - rChrome;
+    if (p.vy > 0) p.vy = -Math.abs(p.vy) * bounce;
+    if (Math.abs(p.vy) < 0.8) p.vy = 0;
+    p.vx *= 0.92;
+    forceFromBelow = true;
+    hit = true;
   }
 
-  // Screen top as a light ceiling (walls handled in tick)
-  if (p.y < r) {
-    p.y = r;
+  // Ceiling = outer bottom of the nav border-bottom outline
+  if (p.y - rChrome <= ceilingY) {
+    p.y = ceilingY + rChrome;
     if (p.vy < 0) p.vy = Math.abs(p.vy) * bounce;
     forceFromAbove = true;
     hit = true;
@@ -1708,12 +1910,9 @@ function spawnScaleEmoji(emojis = SCALE_SAD_EMOJIS, opts = {}) {
   el.style.top = `${oy}px`;
   document.body.appendChild(el);
 
+  // Radius = half the laid-out emoji box (1.35rem), not a guessed shrink
   const bounds = el.getBoundingClientRect();
-  const fontPx = parseFloat(getComputedStyle(el).fontSize) || 18;
-  const r = Math.max(
-    1,
-    Math.max(bounds.width, bounds.height, fontPx) / 2,
-  );
+  const r = Math.max(bounds.width, bounds.height) / 2;
 
   // Fling out from the scale button, then gravity takes over
   let vx;
@@ -1892,13 +2091,9 @@ function spawnTrailBurstParticle(cx, cy, emojis, gen) {
   el.style.top = `${cy}px`;
   document.body.appendChild(el);
 
-  // Collision radius from the glyph’s actual rendered pixels
+  // Radius = half the laid-out emoji box (exact CSS size)
   const bounds = el.getBoundingClientRect();
-  const fontPx = parseFloat(getComputedStyle(el).fontSize) || 18;
-  const r = Math.max(
-    1,
-    Math.max(bounds.width, bounds.height, fontPx) / 2,
-  );
+  const r = Math.max(bounds.width, bounds.height) / 2;
 
   const angle = Math.random() * Math.PI * 2;
   const speed = 4.2 + Math.random() * 8.5;
@@ -1963,7 +2158,8 @@ function startTrailBurstLoop() {
     const bounce = 0.78;
     const friction = Math.pow(0.985, dt);
     const boxes = getTrailObstacleRects();
-    const textRect = getFooterTextRect();
+    const floorY = getBottomChromeFloorY();
+    const ceilingY = getTopChromeCeilingY();
 
     for (let i = trailBurstParticles.length - 1; i >= 0; i--) {
       const p = trailBurstParticles[i];
@@ -1977,7 +2173,7 @@ function startTrailBurstLoop() {
       let bounced = false;
 
       if (p.fromScale) {
-        bounced = updateScaleParticlePhysics(p, textRect, bounce, w);
+        bounced = updateScaleParticlePhysics(p, bounce, w);
 
         if (!p.crushed) {
           if (p.x < p.r) {
@@ -2002,12 +2198,13 @@ function startTrailBurstLoop() {
           p.vx = -Math.abs(p.vx) * bounce;
           bounced = true;
         }
-        if (p.y < p.r) {
-          p.y = p.r;
+        // Bounce on chrome borders (same lines as the yellow sliders)
+        if (p.y - p.r < ceilingY) {
+          p.y = ceilingY + p.r;
           p.vy = Math.abs(p.vy) * bounce;
           bounced = true;
-        } else if (p.y > h - p.r) {
-          p.y = h - p.r;
+        } else if (p.y + p.r > floorY) {
+          p.y = floorY - p.r;
           p.vy = -Math.abs(p.vy) * bounce;
           bounced = true;
         }
@@ -2134,13 +2331,15 @@ function triggerScaleHint(fromRight = false) {
 
 function applyScaleStep(el) {
   const rect = el.getBoundingClientRect();
-  const footerRect = footerEl.getBoundingClientRect();
-  const limitBottom = footerRect.top - 4;
-  const limitRight = window.innerWidth;
+  const bounds = getZoomFitBounds();
+  const limitTop = bounds.top;
+  const limitBottom = bounds.bottom;
+  const limitLeft = bounds.left;
+  const limitRight = bounds.right;
 
-  const isTop = Math.abs(rect.top) < 2;
+  const isTop = Math.abs(rect.top - limitTop) < 2;
   const isBottom = Math.abs(rect.bottom - limitBottom) < 2;
-  const isLeft = Math.abs(rect.left) < 2;
+  const isLeft = Math.abs(rect.left - limitLeft) < 2;
   const isRight = Math.abs(rect.right - limitRight) < 2;
 
   if ((isTop && isBottom) || (isLeft && isRight)) {
@@ -2163,9 +2362,9 @@ function applyScaleStep(el) {
   let ratios = [];
   const currentW = rect.width;
   const currentH = rect.height;
-  const spaceTop = rect.top;
+  const spaceTop = rect.top - limitTop;
   const spaceBottom = limitBottom - rect.bottom;
-  const spaceLeft = rect.left;
+  const spaceLeft = rect.left - limitLeft;
   const spaceRight = limitRight - rect.right;
 
   if (anchor === "top") {
@@ -2276,6 +2475,7 @@ function applyScaleStep(el) {
   el.style.setProperty("--ty", state.currentTy + "px");
   refreshLoaderScale(el);
   if (!canScaleFurther(el)) clearScaleHint();
+  if (state.accordionMode) scheduleNeighborRailsLayout(520);
   return true;
 }
 
@@ -2385,8 +2585,9 @@ document.addEventListener("mousemove", (e) => {
       customCursor.innerHTML = "&rarr;";
       rotation = 0;
     } else {
+      // Same upright + as the trail (was 45° / ×)
       customCursor.innerHTML = "+";
-      rotation = 45;
+      rotation = 0;
     }
   } else if (isOverModel) {
     customCursor.innerHTML = "+";
@@ -2451,8 +2652,14 @@ function handleTrailLogic(cx, cy) {
   if (!state.hasEntered) return;
   if (state.isMobile) return;
   if (state.viewMode !== "trail") return;
-  if (cy < CONFIG.navZoneHeight) return;
-  if (state.isZoomed || canvas.classList.contains("hidden-canvas")) return;
+  if (
+    state.isZoomed ||
+    state.accordionMode ||
+    tickerOpenLock ||
+    canvas.classList.contains("hidden-canvas")
+  ) {
+    return;
+  }
   if (!state.hasMoved) {
     helperText.style.opacity = "0";
     state.hasMoved = true;
@@ -2460,7 +2667,15 @@ function handleTrailLogic(cx, cy) {
   const dist = Math.hypot(cx - state.lastX, cy - state.lastY);
   const limit = CONFIG.minDist;
   if (dist > limit) {
-    createBox(cx, cy);
+    // Near chrome edges: still drop, but snap center so the box stays inside
+    const { x, y } = clampTrailCenter(
+      cx,
+      cy,
+      CONFIG.boxWidth,
+      CONFIG.boxHeight,
+      1,
+    );
+    createBox(x, y);
     state.lastX = cx;
     state.lastY = cy;
   }
@@ -2525,7 +2740,8 @@ canvas.addEventListener("click", (e) => {
   if (
     state.isZoomed &&
     target &&
-    target.classList.contains("zoomed") &&
+    (target.classList.contains("zoomed") ||
+      target.classList.contains("neighbor-sideways")) &&
     !state.isMobile &&
     !isEmbedProject(state.currentGalleryIndex)
   ) {
@@ -2783,20 +2999,14 @@ function attachMobileTrailDrag(el) {
   let origLeft = 0;
   let origTop = 0;
 
-  const clampPos = (nx, ny) => {
-    const scale = CONFIG.mobileScale || 1;
-    const halfW = (CONFIG.mobileBoxWidth * scale) / 2;
-    const halfH = (CONFIG.mobileBoxHeight * scale) / 2;
-    const footerTop = footerEl?.getBoundingClientRect().top ?? window.innerHeight;
-    const minX = halfW + 4;
-    const maxX = Math.max(minX + 1, window.innerWidth - halfW - 4);
-    const minY = CONFIG.navZoneHeight + halfH;
-    const maxY = Math.max(minY + 1, footerTop - halfH - 8);
-    return {
-      x: Math.min(Math.max(nx, minX), maxX),
-      y: Math.min(Math.max(ny, minY), maxY),
-    };
-  };
+  const clampPos = (nx, ny) =>
+    clampTrailCenter(
+      nx,
+      ny,
+      CONFIG.mobileBoxWidth,
+      CONFIG.mobileBoxHeight,
+      CONFIG.mobileScale || 1,
+    );
 
   el.addEventListener(
     "touchstart",
@@ -2860,6 +3070,14 @@ function createProjectBox(galleryIndex, x, y, boxId, options = {}) {
   const container = document.createElement("div");
   container.className = "trail-image";
   container.addEventListener("mouseenter", () => {
+    // No hover tick on an already-open / accordion project
+    if (state.isZoomed) return;
+    if (
+      container.classList.contains("zoomed") ||
+      container.classList.contains("neighbor-sideways")
+    ) {
+      return;
+    }
     playHoverSound();
   });
 
@@ -2972,17 +3190,599 @@ function createBox(x, y) {
   if (state.count >= trailMax) return;
   state.count++;
   const galleryIndex = (state.count - 1) % GALLERIES.length;
-  const container = createProjectBox(galleryIndex, x, y, state.count);
+  const pos = clampTrailCenter(x, y, CONFIG.boxWidth, CONFIG.boxHeight, 1);
+  const container = createProjectBox(
+    galleryIndex,
+    pos.x,
+    pos.y,
+    state.count,
+  );
   canvas.appendChild(container);
   markTrailDrawing();
   playPlaceSound();
 }
 
-function zoomIn(element, options = {}) {
-  const { expandToMax = false } = options;
+const neighborRailsRoot = document.getElementById("neighbor-rails");
+const neighborRailStrip = document.getElementById("neighbor-rail-strip");
+let neighborSwitchLock = false;
+let neighborLayoutTimer = null;
+/** Blocks stacked ticker opens while close→open is in flight */
+let tickerOpenLock = false;
+
+function clearNeighborRails() {
+  if (neighborLayoutTimer) {
+    clearTimeout(neighborLayoutTimer);
+    neighborLayoutTimer = null;
+  }
+  if (neighborRailStrip) neighborRailStrip.innerHTML = "";
+  document.body.classList.remove("neighbor-rails-visible");
+  if (neighborRailsRoot) neighborRailsRoot.setAttribute("aria-hidden", "true");
+  state.isAnimating = false;
+  if (state.zoomedElement) {
+    state.zoomedElement.classList.remove(
+      "neighbor-sideways",
+      "is-closing",
+      "is-opening",
+      "slide-swapping",
+    );
+  }
+}
+
+/** Always low-res still (-sm) for neighbor columns. */
+function neighborCoverSrc(project) {
+  return getMobileCoverPath(project);
+}
+
+/** True when the open project fills the chrome band top-to-bottom. */
+function isOpenTouchingVerticalChrome() {
+  const el = state.zoomedElement;
+  if (!el) return false;
+  const bounds = getZoomFitBounds();
+  const rect = el.getBoundingClientRect();
+  const eps = 3;
+  return (
+    rect.top <= bounds.top + eps && rect.bottom >= bounds.bottom - eps
+  );
+}
+
+/** Trail box aspect — open column keeps this width at full chrome height. */
+function getNaturalOpenWidth(railHeight, totalW, othersCount) {
+  const aspect = CONFIG.boxWidth / CONFIG.boxHeight;
+  let openW = railHeight * aspect;
+  const minSide = 10;
+  const maxOpen = Math.max(minSide, totalW - minSide * Math.max(0, othersCount));
+  return Math.min(openW, maxOpen);
+}
+
+/**
+ * Linked widths across the chrome band.
+ * mode "natural" → open keeps original aspect width; others share the rest.
+ * mode "equal" → every column the same (close phase).
+ */
+function getAccordionSlots(openIndex, mode = "natural", boundsOverride = null) {
+  const n = PROJECTS.length;
+  const bounds = boundsOverride || getZoomFitBounds();
+  const totalW = Math.max(0, bounds.right - bounds.left);
+  const top = bounds.top;
+  const height = Math.max(1, bounds.bottom - bounds.top);
+  if (n < 1 || totalW < 1) {
+    return { slots: [], bounds, top, height, totalW };
+  }
+
+  const others = Math.max(0, n - 1);
+  let openW;
+  let sideW;
+  if (others === 0) {
+    openW = totalW;
+    sideW = 0;
+  } else if (mode === "equal") {
+    openW = totalW / n;
+    sideW = openW;
+  } else {
+    openW = getNaturalOpenWidth(height, totalW, others);
+    sideW = (totalW - openW) / others;
+  }
+
+  const slots = [];
+  let x = bounds.left;
+  for (let i = 0; i < n; i++) {
+    const width = i === openIndex ? openW : sideW;
+    slots.push({ index: i, left: x, width });
+    x += width;
+  }
+  return { slots, bounds, top, height, totalW };
+}
+
+function pinSidewaysStrip(el, left, width, top, height) {
+  el.classList.add("neighbor-sideways", "zoomed");
+  el.classList.remove("faded", "has-framed-video");
+  el.style.position = "fixed";
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
+  el.style.width = `${width}px`;
+  el.style.height = `${height}px`;
+  el.style.transform = "none";
+  el.style.pointerEvents = "auto";
+  el.style.removeProperty("--target-scale");
+  el.style.removeProperty("--tx");
+  el.style.removeProperty("--ty");
+  el.style.removeProperty("--idle-scale");
+  // Drop archive letterbox inset — sideways slot is the frame
+  el.querySelectorAll(".slide-video-framed").forEach((node) => {
+    node.classList.remove("slide-video-framed");
+  });
+}
+
+/** Apply slot geometry to covers (+ optional open trail-image). */
+function applyAccordionLayout(
+  openIndex,
+  mode = "natural",
+  pinOpen = true,
+  boundsOverride = null,
+) {
+  if (!neighborRailStrip) return null;
+  const layout = getAccordionSlots(openIndex, mode, boundsOverride);
+  const { slots, top, height } = layout;
+
+  neighborRailStrip.style.top = `${top}px`;
+  neighborRailStrip.style.left = `${layout.bounds.left}px`;
+  neighborRailStrip.style.width = `${layout.totalW}px`;
+  neighborRailStrip.style.height = `${height}px`;
+
+  slots.forEach((slot) => {
+    const cover = neighborRailStrip.querySelector(
+      `.neighbor-cover[data-gallery-index="${slot.index}"]`,
+    );
+    if (cover) {
+      cover.style.left = `${slot.left - layout.bounds.left}px`;
+      cover.style.width = `${slot.width}px`;
+      cover.style.height = `${height}px`;
+      cover.classList.toggle("is-open-slot", slot.index === openIndex);
+      cover.classList.toggle("is-before-open", slot.index === openIndex - 1);
+    }
+  });
+
+  if (pinOpen) {
+    const openSlot = slots.find((s) => s.index === openIndex);
+    const el = state.zoomedElement;
+    if (openSlot && el) {
+      pinSidewaysStrip(el, openSlot.left, openSlot.width, top, height);
+      if (!el.classList.contains("is-closing")) {
+        el.style.opacity = "1";
+        el.style.filter = "none";
+      }
+      el.style.zIndex = "5000";
+    }
+  }
+
+  return layout;
+}
+
+function buildNeighborRails(openGalleryIndex, options = {}) {
+  const {
+    pinOpen = true,
+    mode = "natural",
+    clearOpenSlot = false,
+  } = options;
+  if (state.isMobile || !neighborRailStrip) return;
+  neighborRailStrip.innerHTML = "";
+
+  PROJECTS.forEach((project, galleryIndex) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "neighbor-cover";
+    btn.dataset.galleryIndex = String(galleryIndex);
+    btn.setAttribute("aria-label", `Open ${project.name}`);
+
+    if (project.blankCover) {
+      btn.classList.add("neighbor-cover-blank");
+    } else {
+      const img = document.createElement("img");
+      img.src = neighborCoverSrc(project);
+      img.alt = "";
+      img.draggable = false;
+      btn.appendChild(img);
+    }
+
+    btn.addEventListener("mouseenter", () => {
+      if (btn.classList.contains("is-open-slot")) return;
+      if (navCenter && project?.name) navCenter.innerText = project.name;
+    });
+    btn.addEventListener("mouseleave", () => {
+      if (!state.isZoomed) return;
+      const open = getProjectByGalleryIndex(state.currentGalleryIndex);
+      if (navCenter && open?.name) navCenter.innerText = open.name;
+    });
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openNeighborProject(galleryIndex);
+    });
+    neighborRailStrip.appendChild(btn);
+  });
+
+  document.body.classList.add("neighbor-rails-visible");
+  if (neighborRailsRoot) neighborRailsRoot.setAttribute("aria-hidden", "false");
+  applyAccordionLayout(openGalleryIndex, mode, pinOpen);
+  if (clearOpenSlot) {
+    neighborRailStrip.querySelectorAll(".neighbor-cover").forEach((cover) => {
+      cover.classList.remove("is-open-slot", "is-before-open");
+    });
+  }
+  preloadAccordionOpenMedia();
+}
+
+function layoutNeighborRails() {
+  if (state.isMobile || !state.isZoomed || !state.zoomedElement) return;
+  if (!state.accordionMode) return;
+
+  if (!isOpenTouchingVerticalChrome()) {
+    // Leave accordion if the open project is no longer full-height
+    if (document.body.classList.contains("neighbor-rails-visible")) {
+      const el = state.zoomedElement;
+      if (el?.classList.contains("neighbor-sideways")) {
+        const rect = el.getBoundingClientRect();
+        finalizeAccordionOpen(el, rect.left, rect.width, rect.top, rect.height);
+      }
+      clearNeighborRails();
+      state.accordionMode = false;
+    }
+    return;
+  }
+
+  if (!document.body.classList.contains("neighbor-rails-visible")) {
+    buildNeighborRails(state.currentGalleryIndex);
+  } else {
+    applyAccordionLayout(state.currentGalleryIndex, "natural");
+  }
+}
+
+function scheduleNeighborRailsLayout(delayMs = 520) {
+  if (!state.accordionMode) return;
+  if (neighborLayoutTimer) clearTimeout(neighborLayoutTimer);
+  neighborLayoutTimer = setTimeout(() => {
+    neighborLayoutTimer = null;
+    layoutNeighborRails();
+  }, delayMs);
+}
+
+function showNeighborRailsForOpen() {
+  if (state.isMobile || !state.isZoomed || !state.accordionMode) return;
+  scheduleNeighborRailsLayout(520);
+}
+
+function finalizeAccordionOpen(el, openLeft, openWidth, railTop, railH) {
+  const cx = openLeft + openWidth / 2;
+  const cy = railTop + railH / 2;
+  el.classList.remove("neighbor-sideways");
+  el.style.position = "";
+  el.style.transform = "";
+  el.style.left = `${cx}px`;
+  el.style.top = `${cy}px`;
+  el.style.width = `${openWidth}px`;
+  el.style.height = `${railH}px`;
+  el.style.opacity = "";
+  el.style.filter = "";
+  el.style.zIndex = "";
+  el.style.setProperty("--target-scale", "1");
+  el.style.setProperty("--tx", "0px");
+  el.style.setProperty("--ty", "0px");
+  el.classList.add("zoomed");
+  state.currentScale = 1;
+  state.initialScale = 1;
+  state.currentTx = 0;
+  state.currentTy = 0;
+  state.anchorEdge = "top";
+  state.isZoomed = true;
+  state.zoomedElement = el;
+  document.body.classList.add("zoomed-active");
+  navScale.style.display = "block";
+  resetScaleHintSession();
+}
+
+/** Start any videos that were held until the accordion open landed. */
+function playDeferredSidewaysVideos(el) {
+  if (!el) return;
+  el.querySelectorAll("video.slide-image[data-defer-play]").forEach((vid) => {
+    delete vid.dataset.deferPlay;
+    vid.muted = true;
+    vid
+      .play()
+      .then(() => {
+        applyVideoSound(vid);
+      })
+      .catch(() => {});
+  });
+}
+
+function loadOpenProjectMedia(el, galleryIndex, onReady) {
+  const project = getProjectByGalleryIndex(galleryIndex);
+  if (!project) {
+    onReady?.();
+    return;
+  }
+  if (project.type === "embed") {
+    mountEmbed(el, project);
+    onReady?.();
+    return;
+  }
+  const gallery = GALLERIES[galleryIndex];
+  if (gallery?.[0]) {
+    loadMedia(
+      gallery[0],
+      el,
+      (newEl) => {
+        // Wait until pixels are ready so switches don’t flash an empty/black box
+        const done = () => onReady?.();
+        if (newEl?.decode) {
+          newEl.decode().then(done).catch(done);
+        } else if (newEl?.tagName === "VIDEO") {
+          if (newEl.readyState >= 2) done();
+          else newEl.addEventListener("loadeddata", done, { once: true });
+        } else {
+          done();
+        }
+      },
+      () => {
+        onReady?.();
+      },
+      "slide-image",
+      {
+        allowVideo: isVideoPath(gallery[0]),
+        objectFit: project?.id === "glbviewer" ? "fill" : undefined,
+        // Hold video on first frame through the open morph
+        deferPlay: isVideoPath(gallery[0]),
+      },
+    );
+  } else {
+    onReady?.();
+  }
+  preloadNeighbors(galleryIndex, 0);
+}
+
+/** Prefetch full open media for every project so switches don’t flash lo-res. */
+function preloadAccordionOpenMedia() {
+  PROJECTS.forEach((project, i) => {
+    if (project.type === "embed" || project.blankCover) return;
+    const src = GALLERIES[i]?.[0];
+    if (!src) return;
+    if (isVideoPath(src)) {
+      const v = document.createElement("video");
+      v.preload = "auto";
+      v.muted = true;
+      v.playsInline = true;
+      v.src = src;
+    } else {
+      const img = new Image();
+      img.src = src;
+    }
+  });
+}
+
+/**
+ * Pin a strip anchored on one edge so width grows/shrinks toward the center.
+ * growLeft=true → right edge fixed; growLeft=false → left edge fixed.
+ */
+function pinAnchoredStrip(el, width, top, height, anchorLeft, growLeft) {
+  const left = growLeft ? anchorLeft - width : anchorLeft;
+  pinSidewaysStrip(el, left, width, top, height);
+}
+
+/**
+ * Show a column cover at the normal unselected look with no fade-in.
+ * Used under a closing strip so removing the strip doesn't pop 0 → 0.14.
+ */
+function revealNeighborCoverUnselected(galleryIndex) {
+  const cover = neighborRailStrip?.querySelector(
+    `.neighbor-cover[data-gallery-index="${galleryIndex}"]`,
+  );
+  if (!cover) return;
+  cover.classList.remove("is-open-slot");
+  const img = cover.querySelector("img");
+  if (!img) return;
+  img.style.transition = "none";
+  img.style.opacity = "0.14";
+  img.style.filter = "grayscale(1)";
+  void img.offsetWidth;
+  img.style.transition = "";
+}
+
+/**
+ * Sideways switch: settle caption/band first, then ease columns horizontally.
+ */
+function openNeighborProject(galleryIndex) {
+  if (state.isMobile || neighborSwitchLock) return;
+  if (!state.isZoomed || !state.zoomedElement) return;
+  if (galleryIndex === state.currentGalleryIndex) return;
+  if (galleryIndex < 0 || galleryIndex >= PROJECTS.length) return;
+  if (!document.body.classList.contains("neighbor-rails-visible")) return;
+
+  neighborSwitchLock = true;
   clearTrailBurstParticles();
   stopAllHoverScrubs();
+  clearScaleHint();
+  hideSwipeHint();
+
+  const prev = state.zoomedElement;
+  const fromIndex = state.currentGalleryIndex;
+  const toIndex = galleryIndex;
+
+  if (!state.isMuted) {
+    zoomSound.currentTime = 0;
+    zoomSound.play().catch(() => {});
+  }
+
+  // Grey cover is already the final unselected look under the strip —
+  // fade the open strip out onto it (avoids 0→0.14 pop when strip is removed)
+  unmountEmbed(prev);
+  pauseBoxVideos(prev);
+  prev.classList.remove("loading-active");
+  revealNeighborCoverUnselected(fromIndex);
+  prev.classList.add("is-closing");
+  prev.style.zIndex = "4900";
+  prev.style.filter = "grayscale(1)";
+  // Force a paint at full opacity, then ease to 0 over the cover
+  prev.classList.add("no-transition");
+  prev.style.opacity = "1";
+  void prev.offsetWidth;
+  prev.classList.remove("no-transition");
+  prev.style.opacity = "0";
+
+  // Warm full media while caption settles
+  const warmSrc = GALLERIES[toIndex]?.[0];
+  if (warmSrc && !isVideoPath(warmSrc)) {
+    const warm = new Image();
+    warm.src = warmSrc;
+  }
+
+  settleCaptionForGallery(toIndex, fromIndex)
+    .then(() => {
+      if (!state.isZoomed || !prev.isConnected) {
+        neighborSwitchLock = false;
+        return;
+      }
+
+      const startLayout = getAccordionSlots(fromIndex, "natural");
+      const endLayout = getAccordionSlots(toIndex, "natural");
+      const startOpen = startLayout.slots.find((s) => s.index === fromIndex);
+      const startClick = startLayout.slots.find((s) => s.index === toIndex);
+      const endOpen = endLayout.slots.find((s) => s.index === toIndex);
+      const endPrev = endLayout.slots.find((s) => s.index === fromIndex);
+      if (!startOpen || !startClick || !endOpen || !endPrev) {
+        neighborSwitchLock = false;
+        return;
+      }
+
+      const clickGrowsLeft = toIndex > fromIndex;
+      const prevShrinksLeft = fromIndex < toIndex;
+
+      const nextBox = createProjectBox(
+        toIndex,
+        startClick.left + startClick.width / 2,
+        startLayout.top + startLayout.height / 2,
+        toIndex + 1,
+        { deferMedia: true },
+      );
+      // Invisible until media is ready — keep the grey cover underneath (no white hole)
+      nextBox.classList.add("media-pending");
+      nextBox.style.backgroundColor = "transparent";
+      nextBox.style.opacity = "0";
+      canvas.appendChild(nextBox);
+
+      state.currentGalleryIndex = toIndex;
+      state.currentSlideIndex = 0;
+      state.slideRequestId = (state.slideRequestId || 0) + 1;
+      state.zoomedElement = nextBox;
+      state.isZoomed = true;
+
+      const clickFixedEdge = clickGrowsLeft
+        ? endOpen.left + endOpen.width
+        : endOpen.left;
+      const prevFixedEdge = prevShrinksLeft
+        ? endPrev.left
+        : endPrev.left + endPrev.width;
+
+      pinSidewaysStrip(
+        prev,
+        startOpen.left,
+        startOpen.width,
+        startLayout.top,
+        startLayout.height,
+      );
+      pinAnchoredStrip(
+        nextBox,
+        startClick.width,
+        startLayout.top,
+        startLayout.height,
+        clickFixedEdge,
+        clickGrowsLeft,
+      );
+      nextBox.style.zIndex = "5000";
+
+      // Geometry for outgoing open; keep from-cover visible (don't re-hide as open slot)
+      applyAccordionLayout(fromIndex, "natural", false);
+      revealNeighborCoverUnselected(fromIndex);
+      void neighborRailStrip?.offsetWidth;
+
+      const runMorph = () => {
+        nextBox.style.opacity = "1";
+        nextBox.classList.remove("media-pending");
+        nextBox.style.backgroundColor = "";
+        nextBox.classList.add("is-opening");
+        applyAccordionLayout(toIndex, "natural", false);
+        // from-cover must stay at unselected look through the shrink
+        revealNeighborCoverUnselected(fromIndex);
+        pinAnchoredStrip(
+          prev,
+          endPrev.width,
+          endLayout.top,
+          endLayout.height,
+          prevFixedEdge,
+          !prevShrinksLeft,
+        );
+        prev.style.opacity = "0";
+        prev.style.filter = "grayscale(1)";
+        pinAnchoredStrip(
+          nextBox,
+          endOpen.width,
+          endLayout.top,
+          endLayout.height,
+          clickFixedEdge,
+          clickGrowsLeft,
+        );
+      };
+
+      const finishMorph = () => {
+        // Cover already matches unselected — removing strip must not change look
+        revealNeighborCoverUnselected(fromIndex);
+        prev.remove();
+        applyAccordionLayout(toIndex, "natural", false);
+        revealNeighborCoverUnselected(fromIndex);
+        state.zoomedElement = nextBox;
+        state.isZoomed = true;
+        document.body.classList.add("zoomed-active");
+        navScale.style.display = "block";
+        resetScaleHintSession();
+        state.currentScale = 1;
+        state.initialScale = 1;
+        state.currentTx = 0;
+        state.currentTy = 0;
+        nextBox.style.opacity = "";
+        nextBox.classList.remove("is-opening", "media-pending");
+        playDeferredSidewaysVideos(nextBox);
+        neighborSwitchLock = false;
+      };
+
+      let started = false;
+      const startOnce = () => {
+        if (started) return;
+        if (!nextBox.querySelector(".slide-image, .embed-shell")) return;
+        started = true;
+        requestAnimationFrame(runMorph);
+        setTimeout(finishMorph, ACCORDION_MOVE_MS + 40);
+      };
+
+      loadOpenProjectMedia(nextBox, toIndex, startOnce);
+      setTimeout(() => {
+        if (started) return;
+        started = true;
+        requestAnimationFrame(runMorph);
+        setTimeout(finishMorph, ACCORDION_MOVE_MS + 40);
+      }, 1200);
+    })
+    .catch(() => {
+      neighborSwitchLock = false;
+    });
+}
+
+
+function zoomIn(element, options = {}) {
+  const { expandToMax = false, accordion = false } = options;
+  clearTrailBurstParticles();
+  stopAllHoverScrubs();
+  clearNeighborRails();
   state.isZoomed = true;
+  state.accordionMode = !!accordion && !state.isMobile;
   state.zoomedElement = element;
   state.currentGalleryIndex = parseInt(element.dataset.galleryIndex, 10);
   // Always start from the cover — same order every open
@@ -3043,7 +3843,13 @@ function zoomIn(element, options = {}) {
 
   clearShuffleGhosts();
   document.querySelectorAll(".trail-image").forEach((sib) => {
-    if (sib !== element) sib.classList.add("faded");
+    if (sib === element) return;
+    if (sib.classList.contains("neighbor-sideways")) {
+      // Sideways morph in progress — don't interrupt
+      return;
+    }
+    sib.classList.remove("zoomed", "neighbor-sideways");
+    sib.classList.add("faded");
   });
   if (state.isMobile) unloadFadedTrailMedia();
 
@@ -3065,11 +3871,10 @@ function zoomIn(element, options = {}) {
       const scaledH =
         (parseFloat(element.style.height) || CONFIG.mobileBoxHeight) * scale;
       const halfH = scaledH / 2;
-      const footerRect = footerEl.getBoundingClientRect();
-      const limitBottom = footerRect.top - 2.5;
+      const bounds = getZoomFitBounds();
 
-      if (newCenterY + halfH > limitBottom) newCenterY = limitBottom - halfH;
-      if (newCenterY - halfH < 0) newCenterY = halfH;
+      if (newCenterY + halfH > bounds.bottom) newCenterY = bounds.bottom - halfH;
+      if (newCenterY - halfH < bounds.top) newCenterY = bounds.top + halfH;
 
       element.style.left = newCenterX + "px";
       element.style.top = newCenterY + "px";
@@ -3091,19 +3896,17 @@ function zoomIn(element, options = {}) {
     return;
   }
 
-  const canvasW = canvas.offsetWidth;
-  const footerRect = footerEl.getBoundingClientRect();
-  const limitBottom = footerRect.top - 3;
+  const bounds = getZoomFitBounds();
   const currentW = parseFloat(element.style.width);
   const currentH = parseFloat(element.style.height);
   const centerX = parseFloat(element.style.left);
   const centerY = parseFloat(element.style.top);
 
   const finalScale = Math.min(
-    centerY / (currentH / 2),
-    (limitBottom - centerY) / (currentH / 2),
-    centerX / (currentW / 2),
-    (canvasW - centerX) / (currentW / 2),
+    (centerY - bounds.top) / (currentH / 2),
+    (bounds.bottom - centerY) / (currentH / 2),
+    (centerX - bounds.left) / (currentW / 2),
+    (bounds.right - centerX) / (currentW / 2),
   );
 
   state.currentScale = finalScale;
@@ -3111,10 +3914,10 @@ function zoomIn(element, options = {}) {
   state.currentTx = 0;
   state.currentTy = 0;
 
-  const distTop = centerY / (currentH / 2);
-  const distBottom = (limitBottom - centerY) / (currentH / 2);
-  const distLeft = centerX / (currentW / 2);
-  const distRight = (canvasW - centerX) / (currentW / 2);
+  const distTop = (centerY - bounds.top) / (currentH / 2);
+  const distBottom = (bounds.bottom - centerY) / (currentH / 2);
+  const distLeft = (centerX - bounds.left) / (currentW / 2);
+  const distRight = (bounds.right - centerX) / (currentW / 2);
 
   let anchor = "";
   if (Math.abs(finalScale - distTop) < 0.01) anchor = "top";
@@ -3129,16 +3932,241 @@ function zoomIn(element, options = {}) {
   element.classList.add("zoomed");
 
   if (isEmbed) {
-    expandToMaxFit(element, () => mountEmbed(element, project));
+    expandToMaxFit(element, () => {
+      mountEmbed(element, project);
+      showNeighborRailsForOpen();
+    });
+    navScale.style.display = "block";
+    resetScaleHintSession();
     return;
   }
 
   if (expandToMax) {
-    expandToMaxFit(element);
+    expandToMaxFit(element, () => showNeighborRailsForOpen());
+  } else if (state.accordionMode) {
+    showNeighborRailsForOpen();
   }
 
   navScale.style.display = "block";
   resetScaleHintSession();
+}
+
+/**
+ * Accordion open from ticker:
+ * 1) settle caption (footer only — no strip yet)
+ * 2) slide all projects in as equal grey columns from the side
+ * 3) expand the clicked column straight into its natural open slot
+ */
+function startAccordionOpen(galleryIndex) {
+  if (state.isMobile) return;
+  if (galleryIndex < 0 || galleryIndex >= PROJECTS.length) return;
+
+  if (gridView) gridView.classList.remove("active");
+  clearNeighborRails();
+  clearTrailForTickerOpen();
+  clearScaleHint();
+  hideSwipeHint();
+
+  if (!state.isMuted) {
+    zoomSound.currentTime = 0;
+    zoomSound.play().catch(() => {});
+  }
+
+  state.isZoomed = true;
+  state.accordionMode = true;
+  state.isAnimating = false;
+  state.currentGalleryIndex = galleryIndex;
+  state.currentSlideIndex = 0;
+  state.slideRequestId = (state.slideRequestId || 0) + 1;
+  state.currentScale = 1;
+  state.initialScale = 1;
+  state.currentTx = 0;
+  state.currentTy = 0;
+  state.anchorEdge = null;
+  state.zoomedElement = null;
+  document.body.classList.add("zoomed-active");
+  navScale.style.display = "block";
+  resetScaleHintSession();
+
+  // Caption only — avoid laying out an empty strip (that caused mid-open jumps)
+  settleCaptionForGallery(galleryIndex, galleryIndex, { layoutBand: false }).then(
+    () => {
+      if (!state.accordionMode || state.currentGalleryIndex !== galleryIndex) {
+        return;
+      }
+
+      const equalLayout = getAccordionSlots(galleryIndex, "equal");
+
+      // Build already in equal/grey mode — never flash natural widths first
+      neighborRailStrip?.classList.add("no-transition");
+      buildNeighborRails(galleryIndex, {
+        pinOpen: false,
+        mode: "equal",
+        clearOpenSlot: true,
+      });
+
+      if (neighborRailStrip) {
+        neighborRailStrip.style.left = `${
+          equalLayout.bounds.left - equalLayout.totalW - 24
+        }px`;
+        void neighborRailStrip.offsetWidth;
+        neighborRailStrip.classList.remove("no-transition");
+        neighborRailStrip.style.left = `${equalLayout.bounds.left}px`;
+      }
+
+      setTimeout(() => {
+        if (
+          !state.accordionMode ||
+          state.currentGalleryIndex !== galleryIndex
+        ) {
+          return;
+        }
+        expandAccordionFromEqual(galleryIndex);
+      }, ACCORDION_INTRO_MS + 40);
+    },
+  );
+}
+
+/**
+ * After grey equal columns are in: open the clicked column into its natural slot.
+ * Start pose = exact equal column (no anchor offset); end pose = natural slot.
+ */
+function expandAccordionFromEqual(galleryIndex) {
+  // Re-measure after intro so caption/band are final
+  const equalLayout = getAccordionSlots(galleryIndex, "equal");
+  const naturalLayout = getAccordionSlots(galleryIndex, "natural");
+  const equalSlot = equalLayout.slots.find((s) => s.index === galleryIndex);
+  const naturalSlot = naturalLayout.slots.find((s) => s.index === galleryIndex);
+  if (!equalSlot || !naturalSlot || !neighborRailStrip) return;
+
+  const box = createProjectBox(
+    galleryIndex,
+    equalSlot.left + equalSlot.width / 2,
+    equalLayout.top + equalLayout.height / 2,
+    galleryIndex + 1,
+    { deferMedia: true },
+  );
+  box.classList.add("from-ticker");
+  canvas.appendChild(box);
+  state.zoomedElement = box;
+  state.isZoomed = true;
+
+  // Sit on the equal column; stay invisible until media is ready (cover shows through)
+  box.classList.add("no-transition", "media-pending");
+  box.style.backgroundColor = "transparent";
+  box.style.opacity = "0";
+  pinSidewaysStrip(
+    box,
+    equalSlot.left,
+    equalSlot.width,
+    equalLayout.top,
+    equalLayout.height,
+  );
+  void box.offsetWidth;
+  box.classList.remove("no-transition");
+
+  const runExpand = () => {
+    if (state.zoomedElement !== box || !state.accordionMode) return;
+
+    // Reveal only once media is in — cover stays until this moment (no white hole)
+    box.style.opacity = "1";
+    box.classList.remove("media-pending");
+    box.style.backgroundColor = "";
+    box.classList.add("is-opening");
+
+    applyAccordionLayout(galleryIndex, "natural", false);
+
+    pinSidewaysStrip(
+      box,
+      naturalSlot.left,
+      naturalSlot.width,
+      naturalLayout.top,
+      naturalLayout.height,
+    );
+
+    setTimeout(() => {
+      if (state.zoomedElement !== box) return;
+      box.style.opacity = "";
+      box.classList.remove("from-ticker", "is-opening", "media-pending");
+      playDeferredSidewaysVideos(box);
+    }, ACCORDION_MOVE_MS + 40);
+  };
+
+  let started = false;
+  const startOnce = () => {
+    if (started) return;
+    // Need at least one slide painted before expanding
+    if (!box.querySelector(".slide-image, .embed-shell")) return;
+    started = true;
+    requestAnimationFrame(() => requestAnimationFrame(runExpand));
+  };
+
+  loadOpenProjectMedia(box, galleryIndex, startOnce);
+  // Fallback if media never reports ready
+  setTimeout(() => {
+    if (started) return;
+    started = true;
+    requestAnimationFrame(() => requestAnimationFrame(runExpand));
+  }, 1200);
+}
+
+/** Remove every trail tile so slider opens never sit on a drawn trail. */
+function clearTrailForTickerOpen() {
+  stopAllHoverScrubs();
+  clearTrailBurstParticles();
+  clearShuffleGhosts();
+  document.querySelectorAll(".trail-image").forEach((el) => el.remove());
+  state.count = 0;
+  state.hasMoved = false;
+  state.lastX = 0;
+  state.lastY = 0;
+  if (helperText) helperText.style.opacity = "0";
+}
+
+/**
+ * Accordion mode entry: only from the top/bottom yellow project sliders.
+ * Close any open project / clear a drawn trail first, then run the intro.
+ */
+function openFromEdgeTicker(galleryIndex) {
+  if (!state.hasEntered || state.isLoading || state.isMobile) return;
+  if (state.aboutActive) return;
+  if (neighborSwitchLock || tickerOpenLock) return;
+  if (galleryIndex < 0 || galleryIndex >= PROJECTS.length) return;
+
+  if (
+    state.isZoomed &&
+    state.accordionMode &&
+    galleryIndex === state.currentGalleryIndex
+  ) {
+    return;
+  }
+
+  // Lock immediately so mouse-move can’t redraw the trail during close→open
+  tickerOpenLock = true;
+
+  const begin = () => {
+    clearTrailForTickerOpen();
+    tickerOpenLock = false;
+    startAccordionOpen(galleryIndex);
+  };
+
+  // Fully close an open project first
+  if (state.isZoomed) {
+    // Hide any faded trail tiles right away (zoomOut would leave them briefly)
+    document
+      .querySelectorAll(".trail-image:not(.zoomed):not(.neighbor-sideways)")
+      .forEach((el) => el.remove());
+    zoomOut({ onComplete: begin });
+    return;
+  }
+
+  // Trail already drawn → clear it before the slider intro
+  clearTrailForTickerOpen();
+  if (gridView?.classList.contains("active")) {
+    gridView.classList.remove("active");
+  }
+  // Small beat so the clear reads, then intro
+  setTimeout(begin, 120);
 }
 
 function addSwipeListener(element) {
@@ -3237,7 +4265,7 @@ function changeSlide(direction, isAutoSkip = false) {
     if (state.loaderTimeout) clearTimeout(state.loaderTimeout);
     const existingLoader = state.zoomedElement.querySelector(".slide-loader");
     if (existingLoader) existingLoader.remove();
-    // Blur the current frame immediately while the next slide loads
+    // Blur the current frame in place while the next slide loads
     state.zoomedElement.classList.add("loading-active");
     state.loaderTimeout = setTimeout(() => {
       if (reqId !== state.slideRequestId) return;
@@ -3300,7 +4328,9 @@ function changeSlide(direction, isAutoSkip = false) {
   );
 }
 
-function zoomOut() {
+function zoomOut(options = {}) {
+  const { onComplete } = options;
+
   if (!state.isMobile && !state.isMuted) {
     const s = new Audio("sounds/swoosh.mp3");
     s.volume = 1.0;
@@ -3310,18 +4340,24 @@ function zoomOut() {
 
   hideSwipeHint();
   clearTrailBurstParticles();
+  clearNeighborRails();
   const wasMobileTrail =
     state.isMobile && state.viewMode === "trail" && !state.aboutActive;
   state.isZoomed = false;
+  state.isAnimating = false;
+  state.accordionMode = false;
   state.zoomedElement = null;
   state.currentSlideIndex = 0;
   state.slideRequestId = (state.slideRequestId || 0) + 1;
+  neighborSwitchLock = false;
   resetInfo();
   navScale.style.display = "none";
   resetScaleHintSession();
   document.body.classList.remove("zoomed-active");
 
-  const zoomedEl = document.querySelector(".trail-image.zoomed");
+  const zoomedEl =
+    document.querySelector(".trail-image.zoomed") ||
+    document.querySelector(".trail-image.neighbor-sideways");
 
   if (wasMobileTrail && zoomedEl) {
     unmountEmbed(zoomedEl);
@@ -3330,8 +4366,14 @@ function zoomOut() {
     const originX = parseFloat(zoomedEl.dataset.originX);
     const originY = parseFloat(zoomedEl.dataset.originY);
 
-    zoomedEl.classList.remove("loading-active");
-    zoomedEl.classList.remove("zoomed");
+    zoomedEl.classList.remove(
+      "loading-active",
+      "zoomed",
+      "neighbor-sideways",
+      "is-closing",
+      "is-opening",
+      "slide-swapping",
+    );
     zoomedEl.style.removeProperty("--tx");
     zoomedEl.style.removeProperty("--ty");
     zoomedEl.style.removeProperty("--target-scale");
@@ -3347,14 +4389,21 @@ function zoomOut() {
         el.classList.remove("faded");
       });
       reloadVisibleThumbnails();
+      onComplete?.();
     }, 550);
     return;
   }
 
   if (zoomedEl) {
     unmountEmbed(zoomedEl);
-    zoomedEl.classList.remove("loading-active");
-    zoomedEl.classList.remove("zoomed");
+    zoomedEl.classList.remove(
+      "loading-active",
+      "zoomed",
+      "neighbor-sideways",
+      "is-closing",
+      "is-opening",
+      "slide-swapping",
+    );
     zoomedEl.style.removeProperty("--tx");
     zoomedEl.style.removeProperty("--ty");
     setTimeout(() => {
@@ -3369,6 +4418,16 @@ function zoomOut() {
   setTimeout(() => {
     if (zoomedEl) zoomedEl.remove();
     document.querySelectorAll(".trail-image").forEach((img) => img.remove());
+
+    if (onComplete) {
+      // Ticker reopen owns the next view — don't flash grid/trail underneath
+      state.count = 0;
+      state.hasMoved = false;
+      state.lastX = 0;
+      state.lastY = 0;
+      onComplete();
+      return;
+    }
 
     if (state.viewMode === "grid") {
       if (gridView) gridView.classList.add("active");
@@ -3392,3 +4451,95 @@ if (navViewMode) {
   navViewMode.innerText = state.viewMode === "grid" ? "trail" : "grid";
   navViewMode.dataset.activeMode = state.viewMode;
 }
+
+/** Decorative glyphs between project names on the edge marquees. */
+const EDGE_TICKER_DECOS = ["₊", "˚", "⊹", "⋆", "𓂃", "｡"];
+
+/** Always a multi-glyph combo from the deco set (never a single icon). */
+function randomEdgeDeco() {
+  const count = 2 + Math.floor(Math.random() * 3); // 2–4 icons
+  let out = "";
+  for (let i = 0; i < count; i++) {
+    out += EDGE_TICKER_DECOS[Math.floor(Math.random() * EDGE_TICKER_DECOS.length)];
+  }
+  return out;
+}
+
+/** Neo-yellow edge marquees: cycle every project name, duplicated for a seamless loop. */
+function initEdgeTickers() {
+  const sequence = PROJECTS.map((p, index) => ({
+    name: p.name,
+    index,
+    deco: randomEdgeDeco(),
+  })).filter((entry) => entry.name);
+  if (!sequence.length) return;
+
+  const appendProjectItem = (group, { name, index, deco }) => {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "edge-ticker-item";
+    item.dataset.galleryIndex = String(index);
+    item.setAttribute("aria-label", `Open ${name}`);
+    const nameEl = document.createElement("span");
+    nameEl.className = "edge-ticker-name";
+    nameEl.textContent = name;
+    item.appendChild(nameEl);
+    const decoEl = document.createElement("span");
+    decoEl.className = "edge-ticker-deco";
+    decoEl.setAttribute("aria-hidden", "true");
+    decoEl.textContent = deco;
+    item.appendChild(decoEl);
+    item.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      openFromEdgeTicker(index);
+    });
+    group.appendChild(item);
+  };
+
+  /** Wide empty beat; promo sits in the middle of the silence */
+  const appendPauseWithPromo = (group) => {
+    const pause = document.createElement("div");
+    pause.className = "edge-ticker-pause";
+    pause.setAttribute("aria-hidden", "false");
+
+    const promo = document.createElement("span");
+    promo.className = "edge-ticker-promo";
+
+    const label = document.createElement("span");
+    label.className = "edge-ticker-promo-label";
+    label.textContent = "always open for collaborations —";
+
+    const link = document.createElement("a");
+    link.className = "edge-ticker-insta";
+    link.href = "https://www.instagram.com/anologii/";
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "insta";
+    link.setAttribute("aria-label", "Open Instagram @anologii");
+
+    promo.append(label, document.createTextNode(" "), link);
+    pause.appendChild(promo);
+    group.appendChild(pause);
+  };
+
+  const fillTrack = (track) => {
+    if (!track) return;
+    track.innerHTML = "";
+    // Two identical groups so -50% translate loops seamlessly
+    for (let g = 0; g < 2; g++) {
+      const group = document.createElement("div");
+      group.className = "edge-ticker-group";
+      for (const entry of sequence) {
+        appendProjectItem(group, entry);
+      }
+      appendPauseWithPromo(group);
+      track.appendChild(group);
+    }
+  };
+
+  fillTrack(document.querySelector("#edge-ticker-top .edge-ticker-track"));
+  fillTrack(document.querySelector("#edge-ticker-bottom .edge-ticker-track"));
+}
+
+initEdgeTickers();
