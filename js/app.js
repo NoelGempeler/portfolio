@@ -383,8 +383,9 @@ const state = {
   hasMoved: false,
   isZoomed: false,
   zoomedElement: null,
-  /** Accordion strip only when opened from the edge ticker sliders */
+  /** Accordion strip: marquees open one project, nav grid shows every column closed */
   accordionMode: false,
+  gridOverview: false,
   currentGalleryIndex: 0,
   currentSlideIndex: 0,
   isAnimating: false,
@@ -580,15 +581,22 @@ if (welcomeScreen) {
   welcomeScreen.addEventListener("click", enterSite);
 }
 
+function isGridMode() {
+  return state.gridOverview || state.accordionMode;
+}
+
+function updateViewModeLabel() {
+  if (!navViewMode) return;
+  const onGrid = isGridMode();
+  navViewMode.innerText = onGrid ? "trail" : "grid";
+  navViewMode.dataset.activeMode = onGrid ? "grid" : "trail";
+}
+
 function applyViewMode(mode, { persist = true } = {}) {
   state.viewMode = mode;
   document.body.classList.remove("view-trail", "view-grid");
   document.body.classList.add(mode === "grid" ? "view-grid" : "view-trail");
-
-  if (navViewMode) {
-    navViewMode.innerText = mode === "grid" ? "trail" : "grid";
-    navViewMode.dataset.activeMode = mode;
-  }
+  updateViewModeLabel();
 
   if (mode === "grid") {
     resetTrail({ respawn: false });
@@ -606,9 +614,51 @@ function applyViewMode(mode, { persist = true } = {}) {
   }
 }
 
-function toggleViewMode() {
-  // Grid mode disabled for now — trail only
-  return;
+function exitGridToTrail() {
+  if (state.isZoomed) {
+    zoomOut({
+      onComplete: () => {
+        state.accordionMode = false;
+        state.gridOverview = false;
+        updateViewModeLabel();
+        if (!state.isMobile) resetTrail();
+      },
+    });
+    return;
+  }
+
+  clearNeighborRails();
+  state.accordionMode = false;
+  state.gridOverview = false;
+  resetInfo();
+  updateViewModeLabel();
+  if (!state.isMobile) resetTrail();
+  else if (state.hasEntered) spawnMobileProjects();
+}
+
+function openGridView() {
+  if (!state.hasEntered || state.isLoading || state.isMobile) return;
+
+  if (isGridMode()) {
+    exitGridToTrail();
+    return;
+  }
+
+  const show = () => {
+    showEqualProjectStrip();
+  };
+
+  if (state.aboutActive) {
+    closeAboutThen(show);
+    return;
+  }
+
+  if (state.isZoomed) {
+    zoomOut({ onComplete: show });
+    return;
+  }
+
+  show();
 }
 
 function renderGrid() {
@@ -713,7 +763,19 @@ checkMobile();
 activateWelcomeCursor();
 window.addEventListener("resize", () => {
   checkMobile();
-  if (state.isZoomed && !state.isMobile) layoutNeighborRails();
+  if (state.isMobile && (state.gridOverview || state.accordionMode)) {
+    clearNeighborRails();
+    state.accordionMode = false;
+    state.gridOverview = false;
+    updateViewModeLabel();
+    if (state.hasEntered && !state.aboutActive && !state.isZoomed) {
+      resetTrail({ respawn: true });
+    }
+    return;
+  }
+  if ((state.isZoomed || state.gridOverview) && !state.isMobile) {
+    layoutNeighborRails();
+  }
 });
 
 function preloadAllCovers() {
@@ -878,11 +940,16 @@ if (navShuffle) {
 
 if (navViewMode) {
   navViewMode.addEventListener("click", () => {
-    toggleViewMode();
+    openGridView();
   });
 }
 
 const modelViewer = document.querySelector("model-viewer");
+const aboutLoader = document.getElementById("about-loader");
+const aboutLoaderRects = aboutLoader
+  ? [...aboutLoader.querySelectorAll(".loading-rect")]
+  : [];
+let aboutModelLoaded = false;
 
 const ABOUT_ORBIT_THETA = "180deg";
 const ABOUT_ORBIT_PHI = "75deg";
@@ -893,6 +960,31 @@ const ABOUT_SCALE_MOBILE = "1.6128 1.6128 1.6128";
 const ABOUT_SCALE_DESKTOP = "1.6128 1.6128 1.6128";
 /** Look-at nudged right so framing sits a bit left of center */
 const ABOUT_CAMERA_TARGET = "0.24m auto auto";
+
+function setAboutLoaderProgress(progress) {
+  if (!aboutLoaderRects.length) return;
+  const filled = Math.min(
+    aboutLoaderRects.length,
+    Math.floor(Math.max(0, progress) * aboutLoaderRects.length + 0.001),
+  );
+  aboutLoaderRects.forEach((rect, i) => {
+    rect.classList.toggle("filled", i < filled);
+  });
+}
+
+function showAboutLoader() {
+  if (!aboutLoader || aboutModelLoaded) return;
+  aboutLoader.classList.add("visible");
+  aboutLoader.setAttribute("aria-hidden", "false");
+  setAboutLoaderProgress(0);
+}
+
+function hideAboutLoader() {
+  if (!aboutLoader) return;
+  setAboutLoaderProgress(1);
+  aboutLoader.classList.remove("visible");
+  aboutLoader.setAttribute("aria-hidden", "true");
+}
 
 function configureAboutModel() {
   if (!modelViewer) return;
@@ -915,9 +1007,24 @@ function configureAboutModel() {
 }
 
 if (modelViewer) {
+  modelViewer.addEventListener("progress", (event) => {
+    const progress = event.detail?.totalProgress ?? 0;
+    if (progress < 1) {
+      aboutModelLoaded = false;
+      showAboutLoader();
+      setAboutLoaderProgress(progress);
+    }
+  });
   modelViewer.addEventListener("load", () => {
+    aboutModelLoaded = true;
+    hideAboutLoader();
     configureAboutModel();
   });
+  modelViewer.addEventListener("error", () => {
+    aboutModelLoaded = false;
+    hideAboutLoader();
+  });
+  if (!modelViewer.loaded) showAboutLoader();
   configureAboutModel();
 }
 
@@ -1641,12 +1748,15 @@ navAbout.addEventListener("click", () => {
   document.body.classList.add("about-active");
   // Desktop: about copy lives in the project caption field
   if (footerText) footerText.innerHTML = ABOUT_CAPTION;
-  if (navCenter) navCenter.innerText = "about";
+  if (navCenter)
+    navCenter.innerHTML =
+      '<a href="mailto:ggg@gigergrafik.ch" target="_blank">@<span class="domain-text">gigergrafik.ch</span></a>';
   navAbout.style.visibility = "hidden";
   navHome.classList.add("g-mode");
   setTimeout(() => {
     aboutPage.classList.add("active");
     aboutPage.scrollTop = 0;
+    if (!aboutModelLoaded) showAboutLoader();
     configureAboutModel();
     setTimeout(() => (aboutPage.style.opacity = "1"), 10);
   }, 400);
@@ -1678,6 +1788,9 @@ navHome.addEventListener("click", (e) => {
       navScale.style.display = "none";
       window.scrollTo(0, 0);
     }, 400);
+  } else if (state.gridOverview || state.accordionMode) {
+    exitGridToTrail();
+    window.scrollTo(0, 0);
   } else if (state.isZoomed) {
     zoomOut();
     setTimeout(() => {
@@ -1781,16 +1894,36 @@ function isScaleButtonCoveredByImage() {
 }
 
 /**
- * Floor for emoji bounce: caption/text top border when a project (or about) is open,
- * otherwise the bottom yellow slider’s top outline.
+ * Floor for emoji bounce: caption top border when a project/about is open,
+ * otherwise the bottom ticker’s top outline (outer edge of border-top).
  */
 function getBottomChromeFloorY() {
-  return getChromeInsets().bottom;
+  if (
+    footerEl &&
+    (document.body.classList.contains("zoomed-active") ||
+      document.body.classList.contains("about-active"))
+  ) {
+    const fr = footerEl.getBoundingClientRect();
+    if (fr.height > 1) return fr.top;
+  }
+  const bottomTicker = document.getElementById("edge-ticker-bottom");
+  if (bottomTicker) return bottomTicker.getBoundingClientRect().top;
+  return window.innerHeight;
 }
 
 /** Outer bottom of the nav’s border-bottom outline. */
 function getTopChromeCeilingY() {
   return getChromeFrame().top;
+}
+
+/**
+ * Color-emoji glyphs sit above the bottom of their layout box — nudge the
+ * contact plane down so they visually rest on the 1px chrome rule.
+ */
+const EMOJI_GLYPH_FLOOR_NUDGE = 3;
+
+function getEmojiFloorContactY() {
+  return getBottomChromeFloorY() + EMOJI_GLYPH_FLOOR_NUDGE;
 }
 
 /**
@@ -1808,7 +1941,7 @@ function updateScaleParticlePhysics(p, bounce, w) {
   let hit = false;
   let forceFromAbove = false; // ceiling pushing down
   let forceFromBelow = false; // floor pushing up
-  const floorY = getBottomChromeFloorY();
+  const floorY = getEmojiFloorContactY();
   const ceilingY = getTopChromeCeilingY();
 
   const resolveBox = (box) => {
@@ -2158,7 +2291,7 @@ function startTrailBurstLoop() {
     const bounce = 0.78;
     const friction = Math.pow(0.985, dt);
     const boxes = getTrailObstacleRects();
-    const floorY = getBottomChromeFloorY();
+    const floorY = getEmojiFloorContactY();
     const ceilingY = getTopChromeCeilingY();
 
     for (let i = trailBurstParticles.length - 1; i >= 0; i--) {
@@ -3215,7 +3348,9 @@ function clearNeighborRails() {
     neighborLayoutTimer = null;
   }
   if (neighborRailStrip) neighborRailStrip.innerHTML = "";
-  document.body.classList.remove("neighbor-rails-visible");
+  document.body.classList.remove("neighbor-rails-visible", "grid-overview");
+  state.gridOverview = false;
+  updateViewModeLabel();
   if (neighborRailsRoot) neighborRailsRoot.setAttribute("aria-hidden", "true");
   state.isAnimating = false;
   if (state.zoomedElement) {
@@ -3233,19 +3368,24 @@ function neighborCoverSrc(project) {
   return getMobileCoverPath(project);
 }
 
-/** True when the open project fills the chrome band top-to-bottom. */
+/** True when the open project still fills the accordion axis. */
 function isOpenTouchingVerticalChrome() {
   const el = state.zoomedElement;
   if (!el) return false;
   const bounds = getZoomFitBounds();
   const rect = el.getBoundingClientRect();
   const eps = 3;
+  if (state.isMobile) {
+    return (
+      rect.left <= bounds.left + eps && rect.right >= bounds.right - eps
+    );
+  }
   return (
     rect.top <= bounds.top + eps && rect.bottom >= bounds.bottom - eps
   );
 }
 
-/** Trail box aspect — open column keeps this width at full chrome height. */
+/** Desktop: open column width from full chrome height. */
 function getNaturalOpenWidth(railHeight, totalW, othersCount) {
   const aspect = CONFIG.boxWidth / CONFIG.boxHeight;
   let openW = railHeight * aspect;
@@ -3254,43 +3394,98 @@ function getNaturalOpenWidth(railHeight, totalW, othersCount) {
   return Math.min(openW, maxOpen);
 }
 
+/** Mobile: open row height from full chrome width (flipped). */
+function getNaturalOpenHeight(railWidth, totalH, othersCount) {
+  const aspect = CONFIG.boxHeight / CONFIG.boxWidth;
+  let openH = railWidth * aspect;
+  const minSide = 10;
+  const maxOpen = Math.max(minSide, totalH - minSide * Math.max(0, othersCount));
+  return Math.min(openH, maxOpen);
+}
+
 /**
- * Linked widths across the chrome band.
- * mode "natural" → open keeps original aspect width; others share the rest.
- * mode "equal" → every column the same (close phase).
+ * Linked slots across the chrome band.
+ * Desktop = horizontal columns; mobile = vertical rows (flipped).
+ * mode "natural" → open keeps trail aspect; others share the rest.
+ * mode "equal" → every slot the same (overview / close phase).
  */
 function getAccordionSlots(openIndex, mode = "natural", boundsOverride = null) {
   const n = PROJECTS.length;
   const bounds = boundsOverride || getZoomFitBounds();
   const totalW = Math.max(0, bounds.right - bounds.left);
+  const totalH = Math.max(1, bounds.bottom - bounds.top);
   const top = bounds.top;
-  const height = Math.max(1, bounds.bottom - bounds.top);
-  if (n < 1 || totalW < 1) {
-    return { slots: [], bounds, top, height, totalW };
+  const left = bounds.left;
+  const vertical = !!state.isMobile;
+
+  if (n < 1 || totalW < 1 || totalH < 1) {
+    return {
+      slots: [],
+      bounds,
+      top,
+      left,
+      height: totalH,
+      width: totalW,
+      totalW,
+      totalH,
+      vertical,
+    };
   }
 
   const others = Math.max(0, n - 1);
-  let openW;
-  let sideW;
-  if (others === 0) {
-    openW = totalW;
-    sideW = 0;
-  } else if (mode === "equal") {
-    openW = totalW / n;
-    sideW = openW;
+  const slots = [];
+
+  if (vertical) {
+    let openH;
+    let sideH;
+    if (others === 0) {
+      openH = totalH;
+      sideH = 0;
+    } else if (mode === "equal") {
+      openH = totalH / n;
+      sideH = openH;
+    } else {
+      openH = getNaturalOpenHeight(totalW, totalH, others);
+      sideH = (totalH - openH) / others;
+    }
+    let y = top;
+    for (let i = 0; i < n; i++) {
+      const height = i === openIndex ? openH : sideH;
+      slots.push({ index: i, left, top: y, width: totalW, height });
+      y += height;
+    }
   } else {
-    openW = getNaturalOpenWidth(height, totalW, others);
-    sideW = (totalW - openW) / others;
+    let openW;
+    let sideW;
+    if (others === 0) {
+      openW = totalW;
+      sideW = 0;
+    } else if (mode === "equal") {
+      openW = totalW / n;
+      sideW = openW;
+    } else {
+      openW = getNaturalOpenWidth(totalH, totalW, others);
+      sideW = (totalW - openW) / others;
+    }
+    let x = left;
+    for (let i = 0; i < n; i++) {
+      const width = i === openIndex ? openW : sideW;
+      slots.push({ index: i, left: x, top, width, height: totalH });
+      x += width;
+    }
   }
 
-  const slots = [];
-  let x = bounds.left;
-  for (let i = 0; i < n; i++) {
-    const width = i === openIndex ? openW : sideW;
-    slots.push({ index: i, left: x, width });
-    x += width;
-  }
-  return { slots, bounds, top, height, totalW };
+  return {
+    slots,
+    bounds,
+    top,
+    left,
+    height: totalH,
+    width: totalW,
+    totalW,
+    totalH,
+    vertical,
+  };
 }
 
 function pinSidewaysStrip(el, left, width, top, height) {
@@ -3313,6 +3508,20 @@ function pinSidewaysStrip(el, left, width, top, height) {
   });
 }
 
+/**
+ * Pin a strip anchored on one edge so size grows/shrinks toward the center.
+ * Desktop: growLeft. Mobile: growUp (vertical flip).
+ */
+function pinAnchoredStrip(el, size, crossStart, crossSize, anchor, growTowardStart) {
+  if (state.isMobile) {
+    const top = growTowardStart ? anchor - size : anchor;
+    pinSidewaysStrip(el, crossStart, crossSize, top, size);
+    return;
+  }
+  const left = growTowardStart ? anchor - size : anchor;
+  pinSidewaysStrip(el, left, size, crossStart, crossSize);
+}
+
 /** Apply slot geometry to covers (+ optional open trail-image). */
 function applyAccordionLayout(
   openIndex,
@@ -3322,21 +3531,22 @@ function applyAccordionLayout(
 ) {
   if (!neighborRailStrip) return null;
   const layout = getAccordionSlots(openIndex, mode, boundsOverride);
-  const { slots, top, height } = layout;
+  const { slots } = layout;
 
-  neighborRailStrip.style.top = `${top}px`;
-  neighborRailStrip.style.left = `${layout.bounds.left}px`;
+  neighborRailStrip.style.top = `${layout.top}px`;
+  neighborRailStrip.style.left = `${layout.left}px`;
   neighborRailStrip.style.width = `${layout.totalW}px`;
-  neighborRailStrip.style.height = `${height}px`;
+  neighborRailStrip.style.height = `${layout.totalH}px`;
 
   slots.forEach((slot) => {
     const cover = neighborRailStrip.querySelector(
       `.neighbor-cover[data-gallery-index="${slot.index}"]`,
     );
     if (cover) {
-      cover.style.left = `${slot.left - layout.bounds.left}px`;
+      cover.style.left = `${slot.left - layout.left}px`;
+      cover.style.top = `${slot.top - layout.top}px`;
       cover.style.width = `${slot.width}px`;
-      cover.style.height = `${height}px`;
+      cover.style.height = `${slot.height}px`;
       cover.classList.toggle("is-open-slot", slot.index === openIndex);
       cover.classList.toggle("is-before-open", slot.index === openIndex - 1);
     }
@@ -3346,7 +3556,13 @@ function applyAccordionLayout(
     const openSlot = slots.find((s) => s.index === openIndex);
     const el = state.zoomedElement;
     if (openSlot && el) {
-      pinSidewaysStrip(el, openSlot.left, openSlot.width, top, height);
+      pinSidewaysStrip(
+        el,
+        openSlot.left,
+        openSlot.width,
+        openSlot.top,
+        openSlot.height,
+      );
       if (!el.classList.contains("is-closing")) {
         el.style.opacity = "1";
         el.style.filter = "none";
@@ -3364,7 +3580,7 @@ function buildNeighborRails(openGalleryIndex, options = {}) {
     mode = "natural",
     clearOpenSlot = false,
   } = options;
-  if (state.isMobile || !neighborRailStrip) return;
+  if (!neighborRailStrip) return;
   neighborRailStrip.innerHTML = "";
 
   PROJECTS.forEach((project, galleryIndex) => {
@@ -3389,6 +3605,10 @@ function buildNeighborRails(openGalleryIndex, options = {}) {
       if (navCenter && project?.name) navCenter.innerText = project.name;
     });
     btn.addEventListener("mouseleave", () => {
+      if (state.gridOverview) {
+        resetInfo();
+        return;
+      }
       if (!state.isZoomed) return;
       const open = getProjectByGalleryIndex(state.currentGalleryIndex);
       if (navCenter && open?.name) navCenter.innerText = open.name;
@@ -3396,6 +3616,10 @@ function buildNeighborRails(openGalleryIndex, options = {}) {
     btn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      if (state.gridOverview) {
+        openColumnFromOverview(galleryIndex);
+        return;
+      }
       openNeighborProject(galleryIndex);
     });
     neighborRailStrip.appendChild(btn);
@@ -3413,7 +3637,14 @@ function buildNeighborRails(openGalleryIndex, options = {}) {
 }
 
 function layoutNeighborRails() {
-  if (state.isMobile || !state.isZoomed || !state.zoomedElement) return;
+  if (state.gridOverview) {
+    applyAccordionLayout(0, "equal", false);
+    neighborRailStrip?.querySelectorAll(".neighbor-cover").forEach((cover) => {
+      cover.classList.remove("is-open-slot", "is-before-open");
+    });
+    return;
+  }
+  if (!state.isZoomed || !state.zoomedElement) return;
   if (!state.accordionMode) return;
 
   if (!isOpenTouchingVerticalChrome()) {
@@ -3426,6 +3657,7 @@ function layoutNeighborRails() {
       }
       clearNeighborRails();
       state.accordionMode = false;
+      updateViewModeLabel();
     }
     return;
   }
@@ -3560,15 +3792,6 @@ function preloadAccordionOpenMedia() {
 }
 
 /**
- * Pin a strip anchored on one edge so width grows/shrinks toward the center.
- * growLeft=true → right edge fixed; growLeft=false → left edge fixed.
- */
-function pinAnchoredStrip(el, width, top, height, anchorLeft, growLeft) {
-  const left = growLeft ? anchorLeft - width : anchorLeft;
-  pinSidewaysStrip(el, left, width, top, height);
-}
-
-/**
  * Show a column cover at the normal unselected look with no fade-in.
  * Used under a closing strip so removing the strip doesn't pop 0 → 0.14.
  */
@@ -3588,7 +3811,8 @@ function revealNeighborCoverUnselected(galleryIndex) {
 }
 
 /**
- * Sideways switch: settle caption/band first, then ease columns horizontally.
+ * Accordion switch: settle caption/band first, then ease slots
+ * (desktop columns / mobile rows).
  */
 function openNeighborProject(galleryIndex) {
   if (state.isMobile || neighborSwitchLock) return;
@@ -3653,13 +3877,14 @@ function openNeighborProject(galleryIndex) {
         return;
       }
 
-      const clickGrowsLeft = toIndex > fromIndex;
-      const prevShrinksLeft = fromIndex < toIndex;
+      const vertical = !!startLayout.vertical;
+      const clickGrowsTowardStart = toIndex > fromIndex;
+      const prevShrinksTowardStart = fromIndex < toIndex;
 
       const nextBox = createProjectBox(
         toIndex,
         startClick.left + startClick.width / 2,
-        startLayout.top + startLayout.height / 2,
+        startClick.top + startClick.height / 2,
         toIndex + 1,
         { deferMedia: true },
       );
@@ -3675,28 +3900,47 @@ function openNeighborProject(galleryIndex) {
       state.zoomedElement = nextBox;
       state.isZoomed = true;
 
-      const clickFixedEdge = clickGrowsLeft
-        ? endOpen.left + endOpen.width
-        : endOpen.left;
-      const prevFixedEdge = prevShrinksLeft
-        ? endPrev.left
-        : endPrev.left + endPrev.width;
+      const clickFixedEdge = vertical
+        ? clickGrowsTowardStart
+          ? endOpen.top + endOpen.height
+          : endOpen.top
+        : clickGrowsTowardStart
+          ? endOpen.left + endOpen.width
+          : endOpen.left;
+      const prevFixedEdge = vertical
+        ? prevShrinksTowardStart
+          ? endPrev.top
+          : endPrev.top + endPrev.height
+        : prevShrinksTowardStart
+          ? endPrev.left
+          : endPrev.left + endPrev.width;
 
       pinSidewaysStrip(
         prev,
         startOpen.left,
         startOpen.width,
-        startLayout.top,
-        startLayout.height,
+        startOpen.top,
+        startOpen.height,
       );
-      pinAnchoredStrip(
-        nextBox,
-        startClick.width,
-        startLayout.top,
-        startLayout.height,
-        clickFixedEdge,
-        clickGrowsLeft,
-      );
+      if (vertical) {
+        pinAnchoredStrip(
+          nextBox,
+          startClick.height,
+          startClick.left,
+          startClick.width,
+          clickFixedEdge,
+          clickGrowsTowardStart,
+        );
+      } else {
+        pinAnchoredStrip(
+          nextBox,
+          startClick.width,
+          startClick.top,
+          startClick.height,
+          clickFixedEdge,
+          clickGrowsTowardStart,
+        );
+      }
       nextBox.style.zIndex = "5000";
 
       // Geometry for outgoing open; keep from-cover visible (don't re-hide as open slot)
@@ -3712,24 +3956,43 @@ function openNeighborProject(galleryIndex) {
         applyAccordionLayout(toIndex, "natural", false);
         // from-cover must stay at unselected look through the shrink
         revealNeighborCoverUnselected(fromIndex);
-        pinAnchoredStrip(
-          prev,
-          endPrev.width,
-          endLayout.top,
-          endLayout.height,
-          prevFixedEdge,
-          !prevShrinksLeft,
-        );
+        if (vertical) {
+          pinAnchoredStrip(
+            prev,
+            endPrev.height,
+            endPrev.left,
+            endPrev.width,
+            prevFixedEdge,
+            !prevShrinksTowardStart,
+          );
+          pinAnchoredStrip(
+            nextBox,
+            endOpen.height,
+            endOpen.left,
+            endOpen.width,
+            clickFixedEdge,
+            clickGrowsTowardStart,
+          );
+        } else {
+          pinAnchoredStrip(
+            prev,
+            endPrev.width,
+            endPrev.top,
+            endPrev.height,
+            prevFixedEdge,
+            !prevShrinksTowardStart,
+          );
+          pinAnchoredStrip(
+            nextBox,
+            endOpen.width,
+            endOpen.top,
+            endOpen.height,
+            clickFixedEdge,
+            clickGrowsTowardStart,
+          );
+        }
         prev.style.opacity = "0";
         prev.style.filter = "grayscale(1)";
-        pinAnchoredStrip(
-          nextBox,
-          endOpen.width,
-          endLayout.top,
-          endLayout.height,
-          clickFixedEdge,
-          clickGrowsLeft,
-        );
       };
 
       const finishMorph = () => {
@@ -3741,7 +4004,7 @@ function openNeighborProject(galleryIndex) {
         state.zoomedElement = nextBox;
         state.isZoomed = true;
         document.body.classList.add("zoomed-active");
-        navScale.style.display = "block";
+        if (!state.isMobile) navScale.style.display = "block";
         resetScaleHintSession();
         state.currentScale = 1;
         state.initialScale = 1;
@@ -3951,6 +4214,98 @@ function zoomIn(element, options = {}) {
   resetScaleHintSession();
 }
 
+/** Nav grid: side-by-side strip with every column closed. */
+function showEqualProjectStrip() {
+  if (state.isMobile) return;
+  if (gridView) gridView.classList.remove("active");
+  clearNeighborRails();
+  clearTrailForTickerOpen();
+  clearScaleHint();
+  hideSwipeHint();
+  resetInfo();
+
+  state.gridOverview = true;
+  state.accordionMode = true;
+  state.isZoomed = false;
+  state.zoomedElement = null;
+  state.currentGalleryIndex = -1;
+  document.body.classList.add("grid-overview");
+  document.body.classList.remove("zoomed-active");
+  if (navScale) navScale.style.display = "none";
+
+  if (!state.isMuted) {
+    zoomSound.currentTime = 0;
+    zoomSound.play().catch(() => {});
+  }
+
+  const layout = getAccordionSlots(0, "equal");
+  neighborRailStrip?.classList.add("no-transition");
+  buildNeighborRails(0, {
+    pinOpen: false,
+    mode: "equal",
+    clearOpenSlot: true,
+  });
+
+  if (neighborRailStrip) {
+    if (layout.vertical) {
+      // Mobile: appear in place — offscreen top intro was getting stuck under the ticker
+      neighborRailStrip.style.top = `${layout.top}px`;
+      neighborRailStrip.style.left = `${layout.left}px`;
+      void neighborRailStrip.offsetWidth;
+      neighborRailStrip.classList.remove("no-transition");
+    } else {
+      neighborRailStrip.style.left = `${layout.bounds.left - layout.totalW - 24}px`;
+      void neighborRailStrip.offsetWidth;
+      neighborRailStrip.classList.remove("no-transition");
+      neighborRailStrip.style.left = `${layout.bounds.left}px`;
+    }
+  }
+  updateViewModeLabel();
+}
+
+/** Open one slot from the closed grid into the same accordion used by marquees. */
+function openColumnFromOverview(galleryIndex) {
+  if (state.isMobile || neighborSwitchLock) return;
+  if (!state.gridOverview) return;
+  if (galleryIndex < 0 || galleryIndex >= PROJECTS.length) return;
+
+  neighborSwitchLock = true;
+  state.gridOverview = false;
+  document.body.classList.remove("grid-overview");
+  state.accordionMode = true;
+  updateViewModeLabel();
+  state.isZoomed = true;
+  state.currentGalleryIndex = galleryIndex;
+  state.currentSlideIndex = 0;
+  state.slideRequestId = (state.slideRequestId || 0) + 1;
+  document.body.classList.add("zoomed-active");
+  if (!state.isMobile) navScale.style.display = "block";
+  resetScaleHintSession();
+
+  if (!state.isMuted) {
+    zoomSound.currentTime = 0;
+    zoomSound.play().catch(() => {});
+  }
+
+  settleCaptionForGallery(galleryIndex, galleryIndex, { layoutBand: false }).then(
+    () => {
+      if (!state.accordionMode || state.currentGalleryIndex !== galleryIndex) {
+        neighborSwitchLock = false;
+        return;
+      }
+      neighborRailStrip?.classList.add("no-transition");
+      applyAccordionLayout(galleryIndex, "equal", false);
+      neighborRailStrip?.querySelectorAll(".neighbor-cover").forEach((cover) => {
+        cover.classList.remove("is-open-slot", "is-before-open");
+      });
+      void neighborRailStrip?.offsetWidth;
+      neighborRailStrip?.classList.remove("no-transition");
+      expandAccordionFromEqual(galleryIndex);
+      neighborSwitchLock = false;
+    },
+  );
+}
+
 /**
  * Accordion open from ticker:
  * 1) settle caption (footer only — no strip yet)
@@ -3985,8 +4340,9 @@ function startAccordionOpen(galleryIndex) {
   state.anchorEdge = null;
   state.zoomedElement = null;
   document.body.classList.add("zoomed-active");
-  navScale.style.display = "block";
+  if (!state.isMobile) navScale.style.display = "block";
   resetScaleHintSession();
+  updateViewModeLabel();
 
   // Caption only — avoid laying out an empty strip (that caused mid-open jumps)
   settleCaptionForGallery(galleryIndex, galleryIndex, { layoutBand: false }).then(
@@ -4006,12 +4362,19 @@ function startAccordionOpen(galleryIndex) {
       });
 
       if (neighborRailStrip) {
-        neighborRailStrip.style.left = `${
-          equalLayout.bounds.left - equalLayout.totalW - 24
-        }px`;
-        void neighborRailStrip.offsetWidth;
-        neighborRailStrip.classList.remove("no-transition");
-        neighborRailStrip.style.left = `${equalLayout.bounds.left}px`;
+        if (equalLayout.vertical) {
+          neighborRailStrip.style.top = `${equalLayout.top}px`;
+          neighborRailStrip.style.left = `${equalLayout.left}px`;
+          void neighborRailStrip.offsetWidth;
+          neighborRailStrip.classList.remove("no-transition");
+        } else {
+          neighborRailStrip.style.left = `${
+            equalLayout.bounds.left - equalLayout.totalW - 24
+          }px`;
+          void neighborRailStrip.offsetWidth;
+          neighborRailStrip.classList.remove("no-transition");
+          neighborRailStrip.style.left = `${equalLayout.bounds.left}px`;
+        }
       }
 
       setTimeout(() => {
@@ -4042,7 +4405,7 @@ function expandAccordionFromEqual(galleryIndex) {
   const box = createProjectBox(
     galleryIndex,
     equalSlot.left + equalSlot.width / 2,
-    equalLayout.top + equalLayout.height / 2,
+    equalSlot.top + equalSlot.height / 2,
     galleryIndex + 1,
     { deferMedia: true },
   );
@@ -4051,7 +4414,7 @@ function expandAccordionFromEqual(galleryIndex) {
   state.zoomedElement = box;
   state.isZoomed = true;
 
-  // Sit on the equal column; stay invisible until media is ready (cover shows through)
+  // Sit on the equal slot; stay invisible until media is ready (cover shows through)
   box.classList.add("no-transition", "media-pending");
   box.style.backgroundColor = "transparent";
   box.style.opacity = "0";
@@ -4059,8 +4422,8 @@ function expandAccordionFromEqual(galleryIndex) {
     box,
     equalSlot.left,
     equalSlot.width,
-    equalLayout.top,
-    equalLayout.height,
+    equalSlot.top,
+    equalSlot.height,
   );
   void box.offsetWidth;
   box.classList.remove("no-transition");
@@ -4080,8 +4443,8 @@ function expandAccordionFromEqual(galleryIndex) {
       box,
       naturalSlot.left,
       naturalSlot.width,
-      naturalLayout.top,
-      naturalLayout.height,
+      naturalSlot.top,
+      naturalSlot.height,
     );
 
     setTimeout(() => {
@@ -4123,15 +4486,51 @@ function clearTrailForTickerOpen() {
   if (helperText) helperText.style.opacity = "0";
 }
 
+/** Leave about, then continue navigation (marquee / grid). */
+function closeAboutThen(onDone) {
+  if (!state.aboutActive) {
+    onDone?.();
+    return;
+  }
+  state.aboutActive = false;
+  aboutPage.style.opacity = "0";
+  navHome.classList.remove("g-mode");
+  resetInfo();
+  setTimeout(() => {
+    aboutPage.classList.remove("active");
+    canvas.classList.remove("hidden-canvas");
+    navAbout.style.visibility = "visible";
+    document.body.classList.remove("about-active");
+    state.isZoomed = false;
+    state.zoomedElement = null;
+    document.body.classList.remove("zoomed-active");
+    if (navScale) navScale.style.display = "none";
+    onDone?.();
+  }, 400);
+}
+
 /**
- * Accordion mode entry: only from the top/bottom yellow project sliders.
- * Close any open project / clear a drawn trail first, then run the intro.
+ * Accordion mode entry: from the top/bottom project marquees.
+ * Close about / any open project / clear a drawn trail first, then run the intro.
  */
 function openFromEdgeTicker(galleryIndex) {
   if (!state.hasEntered || state.isLoading || state.isMobile) return;
-  if (state.aboutActive) return;
   if (neighborSwitchLock || tickerOpenLock) return;
   if (galleryIndex < 0 || galleryIndex >= PROJECTS.length) return;
+
+  if (state.aboutActive) {
+    tickerOpenLock = true;
+    closeAboutThen(() => {
+      tickerOpenLock = false;
+      openFromEdgeTicker(galleryIndex);
+    });
+    return;
+  }
+
+  if (state.gridOverview) {
+    openColumnFromOverview(galleryIndex);
+    return;
+  }
 
   if (
     state.isZoomed &&
@@ -4354,6 +4753,7 @@ function zoomOut(options = {}) {
   navScale.style.display = "none";
   resetScaleHintSession();
   document.body.classList.remove("zoomed-active");
+  updateViewModeLabel();
 
   const zoomedEl =
     document.querySelector(".trail-image.zoomed") ||
@@ -4447,10 +4847,7 @@ function zoomOut(options = {}) {
 document.body.classList.add(
   state.viewMode === "grid" ? "view-grid" : "view-trail",
 );
-if (navViewMode) {
-  navViewMode.innerText = state.viewMode === "grid" ? "trail" : "grid";
-  navViewMode.dataset.activeMode = state.viewMode;
-}
+updateViewModeLabel();
 
 /** Decorative glyphs between project names on the edge marquees. */
 const EDGE_TICKER_DECOS = ["₊", "˚", "⊹", "⋆", "𓂃", "｡"];
@@ -4465,7 +4862,7 @@ function randomEdgeDeco() {
   return out;
 }
 
-/** Neo-yellow edge marquees: cycle every project name, duplicated for a seamless loop. */
+/** Edge marquees: cycle every project name, duplicated for a seamless loop. */
 function initEdgeTickers() {
   const sequence = PROJECTS.map((p, index) => ({
     name: p.name,

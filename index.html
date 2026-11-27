@@ -49,6 +49,7 @@
 
       :root {
         --neo-yellow: #eaff00;
+        --marquee-neon: #39ff14;
         /* Integer px so 1px rules stay crisp (no subpixel double-thickness) */
         --chrome-bar-h: 30px;
         --chrome-rule: 1px solid #ffffff;
@@ -74,20 +75,20 @@
         touch-action: none;
       }
 
-      /* Outermost project tickers — neo yellow bands at the screen edges */
+      /* Outermost project tickers — white bands at the screen edges */
       .edge-ticker {
         position: fixed;
         left: 0;
         right: 0;
         height: var(--chrome-bar-h);
         z-index: 10020;
-        background: var(--neo-yellow);
+        background: #ffffff;
         color: #111111;
         overflow: hidden;
         pointer-events: none;
         display: flex;
         align-items: center;
-        /* border-box: outline borders sit on the bar edge; titles center in the yellow fill */
+        /* border-box: outline borders sit on the bar edge; titles center in the white fill */
         box-sizing: border-box;
         border: none;
         /* Same type size as .nav-text */
@@ -107,7 +108,7 @@
 
       .edge-ticker-bottom {
         bottom: 0;
-        /* Outline = real top + bottom borders of the yellow bar */
+        /* Outline = real top + bottom borders of the white bar */
         border-top: var(--ticker-outline);
         border-bottom: var(--ticker-outline);
       }
@@ -159,13 +160,15 @@
         -webkit-appearance: none;
       }
 
-      .edge-ticker-item:hover {
-        opacity: 0.55;
-      }
-
       .edge-ticker-name {
+        color: #0037ff;
         text-decoration: underline;
         text-underline-offset: 0.12em;
+        transition: color 0.08s linear;
+      }
+
+      .edge-ticker-item:hover .edge-ticker-name {
+        color: var(--marquee-neon);
       }
 
       /* Empty beat between project runs — promo centered in the silence */
@@ -189,15 +192,18 @@
       }
 
       .edge-ticker-promo-label {
+        color: var(--marquee-neon);
         text-decoration: none;
+        transition: color 0.08s linear;
       }
 
       a.edge-ticker-insta {
-        color: inherit;
+        color: var(--marquee-neon);
         text-decoration: underline;
         text-underline-offset: 0.12em;
         pointer-events: auto;
         cursor: none !important;
+        transition: color 0.08s linear;
       }
 
       .edge-ticker-deco {
@@ -207,11 +213,13 @@
         height: 1em;
         line-height: 1;
         font-size: 1em;
-        opacity: 0.7;
+        color: var(--marquee-neon);
+        opacity: 0.85;
         font-weight: 400;
         overflow: hidden;
         pointer-events: none;
         text-decoration: none;
+        transition: color 0.08s linear;
       }
 
       @keyframes edge-ticker-left {
@@ -365,35 +373,33 @@
         --poster-color: transparent;
       }
 
-      .progress-bar {
-        display: block;
-        width: 33%;
-        height: 10%;
-        max-height: 2%;
+      .about-loader {
         position: absolute;
-        left: 50%;
-        top: 50%;
-        transform: translate3d(-50%, -50%, 0);
-        border-radius: 25px;
-        box-shadow:
-          0px 3px 10px 3px rgba(0, 0, 0, 0.5),
-          0px 0px 5px 1px rgba(0, 0, 0, 0.6);
-        background-color: rgba(0, 0, 0, 0.5);
-        z-index: 50;
-      }
-
-      .progress-bar.hide {
+        inset: 0;
+        z-index: 30;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        pointer-events: none;
+        opacity: 0;
         visibility: hidden;
-        transition: visibility 0.3s;
+        transition:
+          opacity 0.25s ease,
+          visibility 0.25s ease;
       }
 
-      .update-bar {
-        background-color: #000;
-        width: 0%;
-        height: 100%;
-        border-radius: 25px;
-        float: left;
-        transition: width 0.3s;
+      .about-loader.visible {
+        opacity: 1;
+        visibility: visible;
+      }
+
+      .about-loader .loading-rect {
+        border-color: #111111;
+      }
+
+      .about-loader .loading-rect.filled {
+        background-color: #111111;
       }
 
       nav {
@@ -505,12 +511,12 @@
       }
 
       #nav-view-mode {
-        display: none !important;
         position: relative;
         cursor: none !important;
-        pointer-events: none;
+        pointer-events: auto;
         user-select: none;
         z-index: 0;
+        flex-shrink: 0;
       }
 
       #nav-sound {
@@ -1050,6 +1056,8 @@
       }
 
       body.zoomed-active.neighbor-rails-visible:not(.about-active)
+        #neighbor-rails,
+      body.grid-overview.neighbor-rails-visible:not(.about-active)
         #neighbor-rails {
         display: block;
       }
@@ -1121,9 +1129,10 @@
         z-index: 5;
       }
 
-      .neighbor-cover:hover img {
-        opacity: 0.28;
-        filter: grayscale(1) brightness(1.08);
+      .neighbor-cover:hover img,
+      .neighbor-cover:active img {
+        opacity: 1;
+        filter: none;
       }
 
       .neighbor-cover.is-open-slot {
@@ -1566,7 +1575,7 @@
     <div id="about-page">
       <div class="about-blend">
       <model-viewer
-          src="scans/fairy_boarding.glb"
+          src="scans/untitled1.glb"
         ar-modes="webxr scene-viewer quick-look"
         camera-controls
           touch-action="none"
@@ -1586,6 +1595,12 @@
           <div slot="progress-bar"></div>
         <div slot="interaction-prompt"></div>
       </model-viewer>
+      <div id="about-loader" class="about-loader" aria-hidden="true">
+        <div class="loading-rect"></div>
+        <div class="loading-rect"></div>
+        <div class="loading-rect"></div>
+        <div class="loading-rect"></div>
+      </div>
 
       <div class="about-center-text"></div>
       <div class="about-bottom-text">
@@ -1620,6 +1635,8 @@
       <div id="swipe-hint">please swipe</div>
     </div>
 
+    <script src="https://cdn.jsdelivr.net/npm/p5@1.11.3/lib/p5.min.js"></script>
+    <script src="js/marquee-neon.js"></script>
     <script type="module" src="js/app.js"></script>
   </body>
 </html>
