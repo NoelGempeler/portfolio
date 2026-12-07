@@ -21,11 +21,15 @@ const TAB_EMOJI_INTERVAL_MS = 260;
 /** Degrees per tab tick — full turn ~ every ~3.1s at 260ms */
 const FAVICON_SPIN_DEG_PER_TICK = 30;
 const FAVICON_SPIN_SIZE = 64;
+/** Chrome tab UI (favicon/title) hitches the page cursor — pause while moving */
+const TAB_MOOD_IDLE_MS = 900;
 
 let tabMoodFrame = 0;
 let tabMoodFrames = [];
 let tabFaviconMood = 0;
 let tabMoodTimer = null;
+let tabMoodIdleTimer = null;
+let tabMoodPointerActive = false;
 let tabTitleFlip = false;
 let tabFaviconIsEmoji = false;
 let faviconSpinAngle = 0;
@@ -205,32 +209,51 @@ function ensureDefaultDocumentBadge() {
   return faviconDefaultBadge;
 }
 
+/**
+ * Pre-bake spin frames once. Calling toDataURL every tab tick was the
+ * spaced cursor hitch (~every TAB_EMOJI_INTERVAL_MS) — encoding a PNG and
+ * swapping the favicon stalls the main thread on a fixed rhythm.
+ */
+let faviconSpinFrames = null;
+let faviconSpinFrameIndex = 0;
+
+function ensureFaviconSpinFrames() {
+  if (faviconSpinFrames) return faviconSpinFrames;
+  const badge = ensureDefaultDocumentBadge();
+  if (!badge) return null;
+
+  const size = FAVICON_SPIN_SIZE;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const steps = Math.max(1, Math.round(360 / FAVICON_SPIN_DEG_PER_TICK));
+  const frames = [];
+  const half = size / 2;
+  for (let i = 0; i < steps; i++) {
+    ctx.clearRect(0, 0, size, size);
+    ctx.save();
+    ctx.translate(half, half);
+    ctx.rotate(((i * FAVICON_SPIN_DEG_PER_TICK) * Math.PI) / 180);
+    ctx.drawImage(badge, -half, -half, size, size);
+    ctx.restore();
+    frames.push(canvas.toDataURL("image/png"));
+  }
+  faviconSpinFrames = frames;
+  return faviconSpinFrames;
+}
+
 /** Wide tab: spin the browser-default-style document logo. */
 function setTabFaviconSpinning() {
   tabFaviconIsEmoji = false;
+  const frames = ensureFaviconSpinFrames();
+  if (!frames?.length) return;
   const link = ensureTabFaviconLink();
   link.type = "image/png";
-
-  const badge = ensureDefaultDocumentBadge();
-  if (!faviconSpinCanvas) {
-    faviconSpinCanvas = document.createElement("canvas");
-    faviconSpinCanvas.width = FAVICON_SPIN_SIZE;
-    faviconSpinCanvas.height = FAVICON_SPIN_SIZE;
-  }
-  const ctx = faviconSpinCanvas.getContext("2d");
-  if (!ctx || !badge) return;
-
-  const size = FAVICON_SPIN_SIZE;
-  const half = size / 2;
-  ctx.clearRect(0, 0, size, size);
-  ctx.save();
-  ctx.translate(half, half);
-  ctx.rotate((faviconSpinAngle * Math.PI) / 180);
-  ctx.drawImage(badge, -half, -half, size, size);
-  ctx.restore();
-
-  faviconSpinAngle = (faviconSpinAngle + FAVICON_SPIN_DEG_PER_TICK) % 360;
-  link.href = faviconSpinCanvas.toDataURL("image/png");
+  link.href = frames[faviconSpinFrameIndex];
+  faviconSpinFrameIndex = (faviconSpinFrameIndex + 1) % frames.length;
 }
 
 function rebuildTabMoodFrames() {
@@ -245,20 +268,22 @@ function setTabTitle(text) {
 }
 
 function updateEmojiTabTitle() {
+  if (tabMoodPointerActive) return;
+  if (document.hidden) return;
   if (!tabMoodFrames.length) rebuildTabMoodFrames();
 
   if (window.innerWidth < 800) {
+    // Mobile: title only — favicon href swaps are what stall Chrome's tab strip
     const mood = TAB_MOOD_LEVELS[tabFaviconMood % TAB_MOOD_LEVELS.length];
-    setTabFaviconEmoji(mood);
     setTabTitle(mood);
     tabFaviconMood = (tabFaviconMood + 1) % TAB_MOOD_LEVELS.length;
     return;
   }
 
-  setTabFaviconSpinning();
+  // Desktop: title wave only. Favicon is set once (spinning href swaps =
+  // Chrome-only cursor hitch; Cursor's embedded browser has no tab strip).
   const len = tabMoodFrames.length;
   if (!len) return;
-  // Explicit wrap so the wave clearly restarts
   if (tabMoodFrame >= len) tabMoodFrame = 0;
   setTabTitle(tabMoodFrames[tabMoodFrame]);
   tabMoodFrame += 1;
@@ -267,16 +292,43 @@ function updateEmojiTabTitle() {
 
 function scheduleTabMoodTick() {
   if (tabMoodTimer) clearTimeout(tabMoodTimer);
+  if (tabMoodPointerActive || document.hidden) return;
   tabMoodTimer = setTimeout(() => {
     updateEmojiTabTitle();
     scheduleTabMoodTick();
   }, TAB_EMOJI_INTERVAL_MS);
 }
 
+/** Real Chrome pays for favicon/title updates; pause the whole ticker while the pointer moves. */
+function notifyTabMoodPointerActivity() {
+  if (!tabMoodPointerActive) {
+    tabMoodPointerActive = true;
+    if (tabMoodTimer) {
+      clearTimeout(tabMoodTimer);
+      tabMoodTimer = null;
+    }
+  }
+  if (tabMoodIdleTimer) clearTimeout(tabMoodIdleTimer);
+  tabMoodIdleTimer = setTimeout(() => {
+    tabMoodPointerActive = false;
+    scheduleTabMoodTick();
+  }, TAB_MOOD_IDLE_MS);
+}
+
 function startEmojiTabTitle() {
   rebuildTabMoodFrames();
+  // Static favicon once — never rewrite href on an interval in Chrome
+  setTabFaviconSpinning();
   updateEmojiTabTitle();
   scheduleTabMoodTick();
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (tabMoodTimer) clearTimeout(tabMoodTimer);
+      tabMoodTimer = null;
+    } else if (!tabMoodPointerActive) {
+      scheduleTabMoodTick();
+    }
+  });
 }
 
 startEmojiTabTitle();
@@ -325,19 +377,13 @@ const shadowObserver = new MutationObserver((mutations) => {
 
 shadowObserver.observe(document.body, { childList: true, subtree: true });
 
-setInterval(() => {
-  document.querySelectorAll("*").forEach((el) => {
-    if (el.shadowRoot) injectShadowStyles(el.shadowRoot);
-  });
-}, 500);
-
 function injectShadowStyles(shadowRoot) {
   if (shadowRoot.querySelector("style[data-cursor-fix]")) return;
   const style = document.createElement("style");
   style.setAttribute("data-cursor-fix", "true");
   style.textContent = `
-    :host, :host *, * { cursor: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAZdEVYdFNvZnR3YXJlAFBhaW50Lk5FVCB2My41LjbQg61aAAAADUlEQVQYV2P4//8/IwAI/QL/+TZZdwAAAABJRU5ErkJggg=='), none !important; caret-color: transparent !important; }
-    a, button, input, canvas, div, .container { cursor: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAZdEVYdFNvZnR3YXJlAFBhaW50Lk5FVCB2My41LjbQg61aAAAADUlEQVQYV2P4//8/IwAI/QL/+TZZdwAAAABJRU5ErkJggg=='), none !important; }
+    :host, :host *, * { cursor: none !important; caret-color: transparent !important; }
+    a, button, input, canvas, div, .container { cursor: none !important; }
   `;
   shadowRoot.appendChild(style);
 }
@@ -346,23 +392,20 @@ document.querySelectorAll("*").forEach((el) => {
   if (el.shadowRoot) injectShadowStyles(el.shadowRoot);
 });
 
-["mouseover", "mousedown", "mouseup", "click", "focus"].forEach((evt) => {
+// Blur only — do NOT rewrite style.cursor on mouseover (that hitch
+// fired on every element boundary and felt like a patterned glitch).
+["mouseup", "click"].forEach((evt) => {
   document.addEventListener(
     evt,
-    (e) => {
-      if (e.target && e.target.style) {
-        e.target.style.cursor = "none";
-      }
-      if (evt === "mouseup" || evt === "click") {
-        if (
-          document.activeElement &&
-          document.activeElement !== document.body
-        ) {
-          document.activeElement.blur();
-        }
+    () => {
+      if (
+        document.activeElement &&
+        document.activeElement !== document.body
+      ) {
+        document.activeElement.blur();
       }
     },
-    { capture: true, passive: false },
+    { capture: true, passive: true },
   );
 });
 
@@ -475,16 +518,146 @@ const swipeHintEl = document.getElementById("swipe-hint");
 const gridView = document.getElementById("grid-view");
 const welcomeScreen = document.getElementById("welcome-screen");
 
-function updateCustomCursor(cx, cy, rotation = 0) {
+let scaleBtnHit = null; // cached {l,r,t,b}; refreshed on zoom/resize
+let zoomedHitRect = null;
+let pendingTrailPoint = null;
+let chromeInsetCache = null;
+let cursorLogicRaf = 0;
+let pendingCursorX = 0;
+let pendingCursorY = 0;
+let pendingCursorTarget = null;
+let cursorGlyph = "plus"; // plus | left | right
+let cursorRotation = 0;
+let cursorColor = "#39ff14";
+let lastZoomRectMs = 0;
+let cursorPosX = -100;
+let cursorPosY = -100;
+let cursorDrawRaf = 0;
+let cursorNeedsRedraw = true;
+const cursorCtx = customCursor?.getContext?.("2d", { alpha: true }) || null;
+
+function syncCursorCanvasSize() {
+  if (!customCursor || !cursorCtx) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const cssW = window.innerWidth;
+  const cssH = window.innerHeight;
+  const w = Math.max(1, Math.floor(cssW * dpr));
+  const h = Math.max(1, Math.floor(cssH * dpr));
+  if (customCursor.width !== w || customCursor.height !== h) {
+    customCursor.width = w;
+    customCursor.height = h;
+    cursorNeedsRedraw = true;
+  }
+  cursorCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+/** Draw Programme + / ← / → into a static full-viewport canvas (element never moves). */
+function paintCustomCursor() {
+  if (!customCursor || !cursorCtx || state.isMobile) return;
+  syncCursorCanvasSize();
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  cursorCtx.clearRect(0, 0, w, h);
+  if (!customCursor.classList.contains("cursor-active")) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const x = Math.round(cursorPosX * dpr) / dpr;
+  const y = Math.round(cursorPosY * dpr) / dpr;
+
+  cursorCtx.save();
+  cursorCtx.translate(x, y);
+  cursorCtx.rotate((cursorRotation * Math.PI) / 180);
+  cursorCtx.fillStyle = cursorColor;
+  cursorCtx.font = '700 3rem "Programme", sans-serif';
+  cursorCtx.textAlign = "center";
+  cursorCtx.textBaseline = "middle";
+  const label =
+    cursorGlyph === "left" ? "←" : cursorGlyph === "right" ? "→" : "+";
+  cursorCtx.fillText(label, 0, 0);
+  cursorCtx.restore();
+  cursorNeedsRedraw = false;
+}
+
+function scheduleCursorDraw() {
+  if (cursorDrawRaf || state.isMobile) return;
+  cursorDrawRaf = requestAnimationFrame(() => {
+    cursorDrawRaf = 0;
+    paintCustomCursor();
+  });
+}
+
+function updateCustomCursor(cx, cy, rotation = cursorRotation) {
   if (!customCursor || state.isMobile) return;
-  customCursor.style.left = cx + "px";
-  customCursor.style.top = cy + "px";
-  customCursor.style.transform = `translate(-50%, -50%) rotate(${rotation}deg)`;
+  cursorRotation = rotation;
+  cursorPosX = cx;
+  cursorPosY = cy;
+  cursorNeedsRedraw = true;
+  scheduleCursorDraw();
+}
+
+function setCursorGlyph(kind) {
+  if (kind === cursorGlyph) return;
+  cursorGlyph = kind;
+  cursorNeedsRedraw = true;
+  scheduleCursorDraw();
+}
+
+function setCursorRotation(rotation) {
+  if (rotation === cursorRotation) return;
+  cursorRotation = rotation;
+  cursorNeedsRedraw = true;
+  scheduleCursorDraw();
+}
+
+function setCursorColor(hex) {
+  if (!hex || hex === cursorColor) return;
+  cursorColor = hex;
+  cursorNeedsRedraw = true;
+  scheduleCursorDraw();
+}
+window.__setCursorNeon = setCursorColor;
+
+if (customCursor && !state.isMobile) {
+  document.fonts?.ready?.then?.(() => scheduleCursorDraw());
+  scheduleCursorDraw();
+  window.addEventListener("resize", () => {
+    cursorNeedsRedraw = true;
+    scheduleCursorDraw();
+  });
+}
+
+function invalidateChromeInsetCache() {
+  chromeInsetCache = null;
+}
+
+function refreshCursorHitCaches() {
+  if (navScale && navScale.style.display !== "none") {
+    const r = navScale.getBoundingClientRect();
+    scaleBtnHit =
+      r.width > 0 || r.height > 0
+        ? { l: r.left, r: r.right, t: r.top, b: r.bottom }
+        : null;
+  } else {
+    scaleBtnHit = null;
+  }
+  if (state.isZoomed && state.zoomedElement) {
+    const r = state.zoomedElement.getBoundingClientRect();
+    zoomedHitRect = {
+      l: r.left,
+      r: r.right,
+      t: r.top,
+      b: r.bottom,
+      w: r.width,
+    };
+  } else {
+    zoomedHitRect = null;
+  }
 }
 
 function activateWelcomeCursor() {
   if (!state.isMobile && customCursor && welcomeScreen) {
     customCursor.classList.add("cursor-active");
+    scheduleCursorDraw();
   }
 }
 
@@ -571,7 +744,10 @@ function enterSite() {
     setTimeout(() => welcomeScreen.remove(), 600);
   }
 
-  if (customCursor) customCursor.classList.add("cursor-active");
+  if (customCursor) {
+    customCursor.classList.add("cursor-active");
+    scheduleCursorDraw();
+  }
   updateHelperText();
   // Phone + desktop: trail only for now
   applyViewMode("trail", { persist: false });
@@ -762,6 +938,7 @@ const checkMobile = () => {
 checkMobile();
 activateWelcomeCursor();
 window.addEventListener("resize", () => {
+  invalidateChromeInsetCache();
   checkMobile();
   if (state.isMobile && (state.gridOverview || state.accordionMode)) {
     clearNeighborRails();
@@ -776,6 +953,7 @@ window.addEventListener("resize", () => {
   if ((state.isZoomed || state.gridOverview) && !state.isMobile) {
     layoutNeighborRails();
   }
+  refreshCursorHitCaches();
 });
 
 function preloadAllCovers() {
@@ -918,7 +1096,7 @@ navAbout.addEventListener("mouseenter", playHoverSound);
 navSound.addEventListener("mouseenter", playHoverSound);
 navScale.addEventListener("mouseenter", () => {
   playHoverSound();
-  startScaleHoverSprinkle();
+  if (canEmitScaleEmojis()) startScaleHoverSprinkle();
 });
 navScale.addEventListener("mouseleave", stopScaleHoverSprinkle);
 if (navViewMode) navViewMode.addEventListener("mouseenter", playHoverSound);
@@ -1055,6 +1233,7 @@ const updateInfo = (boxId) => {
   if (!project) return;
   if (navCenter) navCenter.innerText = project.name;
   if (footerText) footerText.innerHTML = project.caption;
+  invalidateChromeInsetCache();
 };
 
 const resetInfo = () => {
@@ -1062,6 +1241,7 @@ const resetInfo = () => {
     navCenter.innerHTML =
       '<a href="mailto:ggg@gigergrafik.ch" target="_blank">@<span class="domain-text">gigergrafik.ch</span></a>';
   if (footerText) footerText.innerText = "";
+  invalidateChromeInsetCache();
 };
 
 /** Wait helper for staged accordion motion. */
@@ -1079,19 +1259,24 @@ const ACCORDION_BAND_EASE = "cubic-bezier(0.45, 0, 0.2, 1)";
  * Apply target caption and ease footer (+ accordion band when it exists) together.
  * @param {number} galleryIndex
  * @param {number} openIndex currently-open column during band resize
- * @param {{ layoutBand?: boolean }} [options]
+ * @param {{ layoutBand?: boolean, bandMode?: "natural"|"equal", pinOpen?: boolean }} [options]
  */
 function settleCaptionForGallery(
   galleryIndex,
   openIndex = galleryIndex,
   options = {},
 ) {
-  const { layoutBand = true } = options;
+  const {
+    layoutBand = true,
+    bandMode = "natural",
+    pinOpen = true,
+  } = options;
   const hasBand =
     layoutBand && !!neighborRailStrip?.querySelector(".neighbor-cover");
 
   return new Promise((resolve) => {
     document.body.classList.add("zoomed-active");
+    invalidateChromeInsetCache();
     if (!footerEl || !footerText) {
       updateInfo(galleryIndex + 1);
       resolve(0);
@@ -1120,9 +1305,19 @@ function settleCaptionForGallery(
       right: frame.right,
     };
 
+    const applyBand = (bounds) => {
+      applyAccordionLayout(openIndex, bandMode, pinOpen, bounds);
+      // Equal-grid settle: keep every column closed until expand morph
+      if (bandMode === "equal") {
+        neighborRailStrip?.querySelectorAll(".neighbor-cover").forEach((cover) => {
+          cover.classList.remove("is-open-slot", "is-before-open");
+        });
+      }
+    };
+
     const heightDelta = Math.abs(endFooterH - startFooterH);
     if (heightDelta < 1) {
-      if (hasBand) applyAccordionLayout(openIndex, "natural", true, endBounds);
+      if (hasBand) applyBand(endBounds);
       resolve(endFooterH);
       return;
     }
@@ -1136,7 +1331,7 @@ function settleCaptionForGallery(
     if (hasBand) {
       neighborRailStrip?.classList.add("no-transition");
       state.zoomedElement?.classList.add("no-transition");
-      applyAccordionLayout(openIndex, "natural", true, startBounds);
+      applyBand(startBounds);
       void neighborRailStrip?.offsetWidth;
       neighborRailStrip?.classList.remove("no-transition");
       state.zoomedElement?.classList.remove("no-transition");
@@ -1146,16 +1341,18 @@ function settleCaptionForGallery(
 
     requestAnimationFrame(() => {
       footerEl.style.height = `${endFooterH}px`;
-      if (hasBand) applyAccordionLayout(openIndex, "natural", true, endBounds);
+      // Same ease/duration as footer — strip height squeezes while caption rises
+      if (hasBand) applyBand(endBounds);
 
       setTimeout(() => {
         footerEl.style.transition = "";
         footerEl.style.height = "";
         footerEl.style.overflow = "";
+        invalidateChromeInsetCache();
         // Let auto-height settle before anything measures the band again
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
-            if (hasBand) applyAccordionLayout(openIndex, "natural", true);
+            if (hasBand) applyBand();
             resolve(endFooterH);
           });
         });
@@ -1237,6 +1434,8 @@ function getChromeFrame() {
 
 /** Safe content rect inside the chrome frame (+ caption when open). */
 function getChromeInsets() {
+  if (chromeInsetCache) return chromeInsetCache;
+
   const frame = getChromeFrame();
   let { top, bottom, left, right } = frame;
 
@@ -1246,7 +1445,8 @@ function getChromeInsets() {
     if (fr.height > 1 && fr.top < bottom) bottom = fr.top;
   }
 
-  return { top, bottom, left, right };
+  chromeInsetCache = { top, bottom, left, right };
+  return chromeInsetCache;
 }
 
 /** Clamp a trail-box center so the full scaled box stays inside the chrome frame. */
@@ -1809,7 +2009,10 @@ navScale.addEventListener("click", () => {
   if (!state.zoomedElement || state.isMobile) return;
   scaleHintDismissed = true;
   clearScaleHint();
-  fireScaleEmojiPop(SCALE_HAPPY_EMOJIS, 6 + Math.floor(Math.random() * 4));
+  stopScaleHoverSprinkle();
+  if (canEmitScaleEmojis()) {
+    fireScaleEmojiPop(SCALE_HAPPY_EMOJIS, 6 + Math.floor(Math.random() * 4));
+  }
   applyScaleStep(state.zoomedElement);
 });
 
@@ -1860,15 +2063,13 @@ function positionScaleHintGlow() {
 }
 
 function isNearScaleButton(cx, cy) {
-  if (!navScale || navScale.style.display === "none") return false;
-  const rect = navScale.getBoundingClientRect();
-  if (rect.width === 0 && rect.height === 0) return false;
+  if (!scaleBtnHit) return false;
   const pad = SCALE_CURSOR_NEAR_PX;
   return (
-    cx >= rect.left - pad &&
-    cx <= rect.right + pad &&
-    cy >= rect.top - pad &&
-    cy <= rect.bottom + pad
+    cx >= scaleBtnHit.l - pad &&
+    cx <= scaleBtnHit.r + pad &&
+    cy >= scaleBtnHit.t - pad &&
+    cy <= scaleBtnHit.b + pad
   );
 }
 
@@ -1876,20 +2077,38 @@ function isNearScaleButton(cx, cy) {
  * @param {string[]} [emojis]
  * @param {{ x?: number, y?: number, dx?: number, dy?: number, rot?: number }} [opts]
  */
-/** True when the visible zoomed image covers the scale button. */
+/**
+ * True when the open project sits under the scale button.
+ * The image is clipped to the chrome line just *below* the nav, so it almost
+ * never overlaps the scale’s own rect — probe downward from the button into
+ * the content band under it.
+ */
 function isScaleButtonCoveredByImage() {
   if (!navScale || navScale.style.display === "none") return true;
-  const zoomed = state.zoomedElement;
-  if (!zoomed) return false;
+  if (!state.isZoomed || !state.zoomedElement) return false;
+
   const sr = navScale.getBoundingClientRect();
-  const r = zoomed.getBoundingClientRect();
-  if (sr.width < 1 || sr.height < 1 || r.width < 2 || r.height < 2) return false;
-  const pad = 4;
+  const r = state.zoomedElement.getBoundingClientRect();
+  if (sr.width < 1 || sr.height < 1 || r.width < 2 || r.height < 2) {
+    return false;
+  }
+
+  const chromeTop = getZoomFitBounds().top;
+  // Content immediately under the scale control (nav → chrome line + a bit)
+  const probeBottom = Math.max(sr.bottom + 28, chromeTop + 16);
+  const horiz = sr.left < r.right && sr.right > r.left;
+  const vert = sr.top < r.bottom && probeBottom > r.top;
+  return horiz && vert;
+}
+
+function canEmitScaleEmojis() {
   return (
-    sr.left - pad < r.right &&
-    sr.right + pad > r.left &&
-    sr.top - pad < r.bottom &&
-    sr.bottom + pad > r.top
+    !state.isMobile &&
+    state.isZoomed &&
+    !!state.zoomedElement &&
+    !!navScale &&
+    navScale.style.display !== "none" &&
+    !isScaleButtonCoveredByImage()
   );
 }
 
@@ -2025,7 +2244,7 @@ function updateScaleParticlePhysics(p, bounce, w) {
 }
 
 function spawnScaleEmoji(emojis = SCALE_SAD_EMOJIS, opts = {}) {
-  if (isScaleButtonCoveredByImage()) return;
+  if (!canEmitScaleEmojis()) return;
 
   let ox = opts.x;
   let oy = opts.y;
@@ -2083,10 +2302,14 @@ function spawnScaleEmoji(emojis = SCALE_SAD_EMOJIS, opts = {}) {
 
 /** One-shot pop from the scale button (happy on scale click). */
 function fireScaleEmojiPop(emojis, count) {
+  if (!canEmitScaleEmojis()) return;
   let delay = 0;
   for (let i = 0; i < count; i++) {
     delay += 20 + Math.random() * 35;
-    setTimeout(() => spawnScaleEmoji(emojis), delay);
+    setTimeout(() => {
+      if (!canEmitScaleEmojis()) return;
+      spawnScaleEmoji(emojis);
+    }, delay);
   }
 }
 
@@ -2378,15 +2601,10 @@ function stopScaleHoverSprinkle() {
 }
 
 function startScaleHoverSprinkle() {
-  if (state.isMobile || !state.isZoomed || !state.zoomedElement) return;
+  if (!canEmitScaleEmojis()) return;
   stopScaleHoverSprinkle();
   const tick = () => {
-    if (
-      state.isMobile ||
-      !state.isZoomed ||
-      !navScale ||
-      navScale.style.display === "none"
-    ) {
+    if (!canEmitScaleEmojis()) {
       stopScaleHoverSprinkle();
       return;
     }
@@ -2399,8 +2617,7 @@ function startScaleHoverSprinkle() {
 function fireScaleEmojiBurst() {
   if (
     scaleHintDismissed ||
-    !state.isZoomed ||
-    !state.zoomedElement ||
+    !canEmitScaleEmojis() ||
     !canScaleFurther(state.zoomedElement)
   ) {
     clearScaleHint();
@@ -2609,6 +2826,9 @@ function applyScaleStep(el) {
   refreshLoaderScale(el);
   if (!canScaleFurther(el)) clearScaleHint();
   if (state.accordionMode) scheduleNeighborRailsLayout(520);
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => refreshCursorHitCaches());
+  });
   return true;
 }
 
@@ -2676,62 +2896,123 @@ function refreshLoaderScale(element) {
   }
 }
 
-document.addEventListener("mousemove", (e) => {
-  if (state.isMobile) return;
+// Capture: position only — glyph/trail work must not sit on this path
+window.addEventListener(
+  "pointermove",
+  (e) => {
+    if (state.isMobile) return;
+    if (e.pointerType && e.pointerType !== "mouse") return;
+    notifyTabMoodPointerActivity();
+    updateCustomCursor(e.clientX, e.clientY);
+  },
+  { passive: true, capture: true },
+);
 
-  const cx = e.clientX;
-  const cy = e.clientY;
+document.addEventListener(
+  "pointermove",
+  (e) => {
+    if (state.isMobile) return;
+    if (e.pointerType && e.pointerType !== "mouse") return;
 
-  if (!state.hasEntered) {
-    customCursor.innerHTML = "+";
-    updateCustomCursor(cx, cy, 0);
+    pendingCursorX = e.clientX;
+    pendingCursorY = e.clientY;
+    pendingCursorTarget = e.target;
+
+    if (cursorLogicRaf) return;
+    cursorLogicRaf = requestAnimationFrame(() => {
+      cursorLogicRaf = 0;
+      const cx = pendingCursorX;
+      const cy = pendingCursorY;
+      const target = pendingCursorTarget;
+
+      if (!state.hasEntered) {
+        setCursorGlyph("plus");
+        return;
+      }
+      if (state.isLoading) return;
+
+      let glyph = "plus";
+      let rotation = 0;
+      const nearScale = isNearScaleButton(cx, cy);
+
+      if (nearScale) {
+        glyph = "plus";
+      } else if (state.isZoomed && state.zoomedElement) {
+        // Avoid layout thrash: refresh hit box at most ~10Hz while open
+        const now = performance.now();
+        if (!zoomedHitRect || now - lastZoomRectMs > 100) {
+          lastZoomRectMs = now;
+          const r = state.zoomedElement.getBoundingClientRect();
+          zoomedHitRect = {
+            l: r.left,
+            r: r.right,
+            t: r.top,
+            b: r.bottom,
+            w: r.width,
+          };
+        }
+        const rect = zoomedHitRect;
+        const embedOpen = isEmbedProject(state.currentGalleryIndex);
+        const overImage =
+          !embedOpen &&
+          rect.w > 2 &&
+          cx >= rect.l &&
+          cx <= rect.r &&
+          cy >= rect.t &&
+          cy <= rect.b;
+        const overNeighbor = !!target?.closest?.(".neighbor-cover");
+        const overChrome = !!target?.closest?.(
+          "nav, footer, .edge-ticker, a, button",
+        );
+
+        if (overImage && cx - rect.l < rect.w / 2) glyph = "left";
+        else if (overImage) glyph = "right";
+        else if (overNeighbor || overChrome) glyph = "plus";
+        else {
+          // Close / backdrop area → + tilted into ×
+          glyph = "plus";
+          rotation = 45;
+        }
+      } else if (target?.tagName?.toLowerCase?.() === "model-viewer") {
+        glyph = "plus";
+      }
+
+      setCursorGlyph(glyph);
+      setCursorRotation(rotation);
+
+      if (
+        state.viewMode === "trail" &&
+        !state.isZoomed &&
+        !state.accordionMode &&
+        !tickerOpenLock
+      ) {
+        const dist = Math.hypot(cx - state.lastX, cy - state.lastY);
+        if (dist > CONFIG.minDist) {
+          pendingTrailPoint = { x: cx, y: cy };
+          state.lastX = cx;
+          state.lastY = cy;
+          if (!state.hasMoved) {
+            if (helperText) helperText.style.opacity = "0";
+            state.hasMoved = true;
+          }
+        }
+      }
+    });
+  },
+  { passive: true },
+);
+
+// Trail boxes off the pointer path entirely
+setInterval(() => {
+  if (!pendingTrailPoint || state.isMobile) return;
+  if (state.isZoomed || state.accordionMode || tickerOpenLock) {
+    pendingTrailPoint = null;
     return;
   }
-
-  if (state.isLoading) return;
-  customCursor.style.left = cx + "px";
-  customCursor.style.top = cy + "px";
-
-  let rotation = 0;
-  const isOverModel = e.target.tagName.toLowerCase() === "model-viewer";
-  const nearScale = isNearScaleButton(cx, cy);
-
-  if (nearScale) {
-    // Near scale: normal + so the button is easy to hit
-    customCursor.innerHTML = "+";
-    rotation = 0;
-  } else if (state.isZoomed && state.zoomedElement) {
-    const rect = state.zoomedElement.getBoundingClientRect();
-    const embedOpen = isEmbedProject(state.currentGalleryIndex);
-    const overImage =
-      !embedOpen &&
-      cx >= rect.left &&
-      cx <= rect.right &&
-      cy >= rect.top &&
-      cy <= rect.bottom;
-    const onLeftHalf = overImage && cx - rect.left < rect.width / 2;
-
-    if (onLeftHalf) {
-      customCursor.innerHTML = "&larr;";
-      rotation = 0;
-    } else if (overImage) {
-      customCursor.innerHTML = "&rarr;";
-      rotation = 0;
-    } else {
-      // Same upright + as the trail (was 45° / ×)
-      customCursor.innerHTML = "+";
-      rotation = 0;
-    }
-  } else if (isOverModel) {
-    customCursor.innerHTML = "+";
-    rotation = 0;
-  } else {
-    customCursor.innerHTML = "+";
-  }
-
-  customCursor.style.transform = `translate(-50%, -50%) rotate(${rotation}deg)`;
-  handleTrailLogic(cx, cy);
-});
+  const p = pendingTrailPoint;
+  pendingTrailPoint = null;
+  createBox(p.x, p.y);
+}, 32);
 
 document.addEventListener(
   "touchmove",
@@ -3710,6 +3991,7 @@ function finalizeAccordionOpen(el, openLeft, openWidth, railTop, railH) {
   document.body.classList.add("zoomed-active");
   navScale.style.display = "block";
   resetScaleHintSession();
+  refreshCursorHitCaches();
 }
 
 /** Start any videos that were held until the accordion open landed. */
@@ -4198,20 +4480,26 @@ function zoomIn(element, options = {}) {
     expandToMaxFit(element, () => {
       mountEmbed(element, project);
       showNeighborRailsForOpen();
+      refreshCursorHitCaches();
     });
     navScale.style.display = "block";
     resetScaleHintSession();
+    refreshCursorHitCaches();
     return;
   }
 
   if (expandToMax) {
-    expandToMaxFit(element, () => showNeighborRailsForOpen());
+    expandToMaxFit(element, () => {
+      showNeighborRailsForOpen();
+      refreshCursorHitCaches();
+    });
   } else if (state.accordionMode) {
     showNeighborRailsForOpen();
   }
 
   navScale.style.display = "block";
   resetScaleHintSession();
+  refreshCursorHitCaches();
 }
 
 /** Nav grid: side-by-side strip with every column closed. */
@@ -4247,18 +4535,38 @@ function showEqualProjectStrip() {
   });
 
   if (neighborRailStrip) {
-    if (layout.vertical) {
-      // Mobile: appear in place — offscreen top intro was getting stuck under the ticker
-      neighborRailStrip.style.top = `${layout.top}px`;
-      neighborRailStrip.style.left = `${layout.left}px`;
-      void neighborRailStrip.offsetWidth;
-      neighborRailStrip.classList.remove("no-transition");
-    } else {
-      neighborRailStrip.style.left = `${layout.bounds.left - layout.totalW - 24}px`;
-      void neighborRailStrip.offsetWidth;
-      neighborRailStrip.classList.remove("no-transition");
-      neighborRailStrip.style.left = `${layout.bounds.left}px`;
-    }
+    // Full frame from the start — covers are visually squeezed, then open upward
+    neighborRailStrip.style.left = `${layout.left}px`;
+    neighborRailStrip.style.width = `${layout.totalW}px`;
+    neighborRailStrip.style.top = `${layout.top}px`;
+    neighborRailStrip.style.height = `${layout.totalH}px`;
+
+    const covers = [
+      ...neighborRailStrip.querySelectorAll(".neighbor-cover"),
+    ];
+    covers.forEach((cover) => {
+      cover.style.transformOrigin = "50% 100%";
+      cover.style.transform = "scaleY(0.001)";
+      cover.style.transition = "none";
+    });
+    void neighborRailStrip.offsetWidth;
+    neighborRailStrip.classList.remove("no-transition");
+    covers.forEach((cover) => {
+      cover.style.transition = `transform ${ACCORDION_INTRO_MS}ms cubic-bezier(0.45, 0, 0.2, 1)`;
+      cover.style.transform = "scaleY(1)";
+    });
+    window.setTimeout(() => {
+      if (!neighborRailStrip || !state.gridOverview) return;
+      covers.forEach((cover) => {
+        cover.style.transition = "";
+        cover.style.transform = "";
+        cover.style.transformOrigin = "";
+      });
+      applyAccordionLayout(0, "equal", false);
+      neighborRailStrip.querySelectorAll(".neighbor-cover").forEach((cover) => {
+        cover.classList.remove("is-open-slot", "is-before-open");
+      });
+    }, ACCORDION_INTRO_MS + 40);
   }
   updateViewModeLabel();
 }
@@ -4287,23 +4595,24 @@ function openColumnFromOverview(galleryIndex) {
     zoomSound.play().catch(() => {});
   }
 
-  settleCaptionForGallery(galleryIndex, galleryIndex, { layoutBand: false }).then(
-    () => {
-      if (!state.accordionMode || state.currentGalleryIndex !== galleryIndex) {
-        neighborSwitchLock = false;
-        return;
-      }
-      neighborRailStrip?.classList.add("no-transition");
-      applyAccordionLayout(galleryIndex, "equal", false);
-      neighborRailStrip?.querySelectorAll(".neighbor-cover").forEach((cover) => {
-        cover.classList.remove("is-open-slot", "is-before-open");
-      });
-      void neighborRailStrip?.offsetWidth;
-      neighborRailStrip?.classList.remove("no-transition");
-      expandAccordionFromEqual(galleryIndex);
+  // Caption + equal strip height move together (text rises, columns squeeze up).
+  // Horizontal expand of the clicked column runs after that settle.
+  settleCaptionForGallery(galleryIndex, galleryIndex, {
+    layoutBand: true,
+    bandMode: "equal",
+    pinOpen: false,
+  }).then(() => {
+    if (!state.accordionMode || state.currentGalleryIndex !== galleryIndex) {
       neighborSwitchLock = false;
-    },
-  );
+      return;
+    }
+    // Stay in equal columns (no open-slot flash) until expand morph starts
+    neighborRailStrip?.querySelectorAll(".neighbor-cover").forEach((cover) => {
+      cover.classList.remove("is-open-slot", "is-before-open");
+    });
+    expandAccordionFromEqual(galleryIndex);
+    neighborSwitchLock = false;
+  });
 }
 
 /**
@@ -4431,10 +4740,17 @@ function expandAccordionFromEqual(galleryIndex) {
   const runExpand = () => {
     if (state.zoomedElement !== box || !state.accordionMode) return;
 
-    // Reveal only once media is in — cover stays until this moment (no white hole)
-    box.style.opacity = "1";
+    // Reveal only once media is in — cover stays until this moment (no white hole).
+    // Cancel any in-flight opacity tween; a stuck 0→1 left the strip invisible.
+    try {
+      box.getAnimations?.({ subtree: true }).forEach((a) => a.cancel());
+    } catch (_) {}
+    box.classList.add("no-transition");
+    box.style.setProperty("opacity", "1");
     box.classList.remove("media-pending");
     box.style.backgroundColor = "";
+    void box.offsetWidth;
+    box.classList.remove("no-transition");
     box.classList.add("is-opening");
 
     applyAccordionLayout(galleryIndex, "natural", false);
@@ -4449,9 +4765,13 @@ function expandAccordionFromEqual(galleryIndex) {
 
     setTimeout(() => {
       if (state.zoomedElement !== box) return;
-      box.style.opacity = "";
+      try {
+        box.getAnimations?.({ subtree: true }).forEach((a) => a.cancel());
+      } catch (_) {}
+      box.style.setProperty("opacity", "1");
       box.classList.remove("from-ticker", "is-opening", "media-pending");
       playDeferredSidewaysVideos(box);
+      refreshCursorHitCaches();
     }, ACCORDION_MOVE_MS + 40);
   };
 
@@ -4754,6 +5074,7 @@ function zoomOut(options = {}) {
   resetScaleHintSession();
   document.body.classList.remove("zoomed-active");
   updateViewModeLabel();
+  refreshCursorHitCaches();
 
   const zoomedEl =
     document.querySelector(".trail-image.zoomed") ||
@@ -4894,11 +5215,27 @@ function initEdgeTickers() {
     group.appendChild(item);
   };
 
-  /** Wide empty beat; promo sits in the middle of the silence */
+  /** Deco icons filling the gap between projects and the collab promo */
+  const appendDecoRun = (parent, count = 7) => {
+    const run = document.createElement("span");
+    run.className = "edge-ticker-deco-run";
+    run.setAttribute("aria-hidden", "true");
+    for (let i = 0; i < count; i++) {
+      const deco = document.createElement("span");
+      deco.className = "edge-ticker-deco";
+      deco.textContent = randomEdgeDeco();
+      run.appendChild(deco);
+    }
+    parent.appendChild(run);
+  };
+
+  /** Promo between project runs, with icon runs on both sides */
   const appendPauseWithPromo = (group) => {
     const pause = document.createElement("div");
     pause.className = "edge-ticker-pause";
     pause.setAttribute("aria-hidden", "false");
+
+    appendDecoRun(pause, 7);
 
     const promo = document.createElement("span");
     promo.className = "edge-ticker-promo";
@@ -4917,6 +5254,7 @@ function initEdgeTickers() {
 
     promo.append(label, document.createTextNode(" "), link);
     pause.appendChild(promo);
+    appendDecoRun(pause, 7);
     group.appendChild(pause);
   };
 
@@ -4940,3 +5278,4 @@ function initEdgeTickers() {
 }
 
 initEdgeTickers();
+window.__refreshNeonNodes?.();
