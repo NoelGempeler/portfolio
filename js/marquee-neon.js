@@ -31,6 +31,7 @@ function collectNeonRoots() {
 function applyNeon(hex) {
   if (hex === lastColor) return;
   lastColor = hex;
+  document.documentElement.style.setProperty("--cursor-neon", hex);
   if (!neonRoots) collectNeonRoots();
   for (let i = 0; i < neonRoots.length; i++) {
     neonRoots[i].style.color = hex;

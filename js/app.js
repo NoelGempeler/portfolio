@@ -8,6 +8,11 @@ import {
   isVideoPath,
   getMobileVideoPath,
 } from "./projects.js";
+import {
+  isAboutSnakeMode,
+  startAboutSnake,
+  stopAboutSnake,
+} from "./about-snake.js";
 
 console.log("Application initializing...");
 
@@ -269,7 +274,9 @@ function setTabTitle(text) {
 
 function updateEmojiTabTitle() {
   if (tabMoodPointerActive) return;
-  if (document.hidden) return;
+  // A focused Chrome tab hitches the cursor every time the title is rewritten.
+  // Keep the wave for a background tab, where the title is what you actually see.
+  if (!document.hidden) return;
   if (!tabMoodFrames.length) rebuildTabMoodFrames();
 
   if (window.innerWidth < 800) {
@@ -292,11 +299,7 @@ function updateEmojiTabTitle() {
 
 function scheduleTabMoodTick() {
   if (tabMoodTimer) clearTimeout(tabMoodTimer);
-  if (tabMoodPointerActive || document.hidden) return;
-  tabMoodTimer = setTimeout(() => {
-    updateEmojiTabTitle();
-    scheduleTabMoodTick();
-  }, TAB_EMOJI_INTERVAL_MS);
+  tabMoodTimer = null;
 }
 
 /** Real Chrome pays for favicon/title updates; pause the whole ticker while the pointer moves. */
@@ -317,18 +320,14 @@ function notifyTabMoodPointerActivity() {
 
 function startEmojiTabTitle() {
   rebuildTabMoodFrames();
-  // Static favicon once — never rewrite href on an interval in Chrome
+  // Static favicon and one title write. Chrome 159 hitches the pointer when
+  // the tab title or favicon is rewritten, including from a background timer.
   setTabFaviconSpinning();
-  updateEmojiTabTitle();
-  scheduleTabMoodTick();
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      if (tabMoodTimer) clearTimeout(tabMoodTimer);
-      tabMoodTimer = null;
-    } else if (!tabMoodPointerActive) {
-      scheduleTabMoodTick();
-    }
-  });
+  if (window.innerWidth < 800) {
+    setTabTitle(TAB_MOOD_LEVELS[0]);
+  } else if (tabMoodFrames.length) {
+    setTabTitle(tabMoodFrames[0]);
+  }
 }
 
 startEmojiTabTitle();
@@ -426,7 +425,7 @@ const state = {
   hasMoved: false,
   isZoomed: false,
   zoomedElement: null,
-  /** Accordion strip: marquees open one project, nav grid shows every column closed */
+  /** Accordion strip: marquees open one project, nav grid shows the centered list */
   accordionMode: false,
   gridOverview: false,
   currentGalleryIndex: 0,
@@ -480,6 +479,23 @@ const blingSound = new Audio("sounds/bling.mp3");
 blingSound.preload = "auto";
 blingSound.volume = 1.0;
 
+const campfireSound = document.createElement("audio");
+campfireSound.id = "campfire-audio";
+campfireSound.src = "sounds/campfire.mp3";
+campfireSound.loop = true;
+campfireSound.preload = "auto";
+campfireSound.volume = 0.7;
+campfireSound.setAttribute("playsinline", "");
+document.body.appendChild(campfireSound);
+
+function syncCampfire() {
+  if (state.hasEntered && !state.isMuted) {
+    campfireSound.play().catch(() => {});
+  } else {
+    campfireSound.pause();
+  }
+}
+
 const NOTIFY_POOL_SIZE = 3;
 const notifyPool = [];
 let notifyPoolIndex = 0;
@@ -516,6 +532,13 @@ const footerEl = document.querySelector("footer");
 const customCursor = document.getElementById("custom-cursor");
 const swipeHintEl = document.getElementById("swipe-hint");
 const gridView = document.getElementById("grid-view");
+const gridHoverLayer = document.createElement("div");
+gridHoverLayer.id = "grid-hover-previews";
+gridHoverLayer.setAttribute("aria-hidden", "true");
+let gridHoverIndex = -1;
+let gridHoverPos = null;
+let gridPreviewPositions = [];
+let restoreGridAfterZoom = false;
 const welcomeScreen = document.getElementById("welcome-screen");
 
 let scaleBtnHit = null; // cached {l,r,t,b}; refreshed on zoom/resize
@@ -529,6 +552,7 @@ let pendingCursorTarget = null;
 let cursorGlyph = "plus"; // plus | left | right
 let cursorRotation = 0;
 let cursorColor = "#39ff14";
+let cursorOverGridItem = false;
 let lastZoomRectMs = 0;
 let cursorPosX = -100;
 let cursorPosY = -100;
@@ -567,7 +591,7 @@ function paintCustomCursor() {
   cursorCtx.save();
   cursorCtx.translate(x, y);
   cursorCtx.rotate((cursorRotation * Math.PI) / 180);
-  cursorCtx.fillStyle = cursorColor;
+  cursorCtx.fillStyle = cursorOverGridItem ? "#ffffff" : cursorColor;
   cursorCtx.font = '700 3rem "Programme", sans-serif';
   cursorCtx.textAlign = "center";
   cursorCtx.textBaseline = "middle";
@@ -612,10 +636,20 @@ function setCursorRotation(rotation) {
 function setCursorColor(hex) {
   if (!hex || hex === cursorColor) return;
   cursorColor = hex;
+  window.__aboutSnakeCursorColor = hex;
+  document.documentElement.style.setProperty("--cursor-neon", hex);
+  cursorNeedsRedraw = true;
+  scheduleCursorDraw();
+}
+
+function setCursorOverGridItem(over) {
+  if (cursorOverGridItem === over) return;
+  cursorOverGridItem = over;
   cursorNeedsRedraw = true;
   scheduleCursorDraw();
 }
 window.__setCursorNeon = setCursorColor;
+window.__aboutSnakeCursorColor = cursorColor;
 
 if (customCursor && !state.isMobile) {
   document.fonts?.ready?.then?.(() => scheduleCursorDraw());
@@ -654,13 +688,6 @@ function refreshCursorHitCaches() {
   }
 }
 
-function activateWelcomeCursor() {
-  if (!state.isMobile && customCursor && welcomeScreen) {
-    customCursor.classList.add("cursor-active");
-    scheduleCursorDraw();
-  }
-}
-
 function getProjectByBoxId(boxId) {
   return PROJECTS[boxId - 1] || null;
 }
@@ -690,6 +717,7 @@ function setSoundMuted(muted) {
   document.querySelectorAll("video").forEach((video) => {
     applyVideoSound(video);
   });
+  syncCampfire();
 }
 
 /** Keep video playback in sync with mute UI (especially on mobile). */
@@ -737,6 +765,7 @@ function enterSite() {
     setSoundMuted(true);
   } else {
     enableSound();
+    unlockGridPiano();
   }
 
   if (welcomeScreen) {
@@ -761,6 +790,279 @@ function isGridMode() {
   return state.gridOverview || state.accordionMode;
 }
 
+/** Holds trail drawing until a closed project has finished and covers are ready. */
+let trailCloseLock = false;
+let trailCloseGen = 0;
+let trailPointerSeeded = true;
+
+/** Trail drawing stays off in grid, and while a grid project is closing back to the list. */
+function isTrailDrawBlocked() {
+  return (
+    trailCloseLock ||
+    state.viewMode !== "trail" ||
+    state.isZoomed ||
+    state.accordionMode ||
+    state.gridOverview ||
+    restoreGridAfterZoom ||
+    tickerOpenLock ||
+    canvas.classList.contains("hidden-canvas")
+  );
+}
+
+function playProjectOpenSound() {
+  if (state.isMuted || state.isMobile) return;
+  zoomSound.currentTime = 0;
+  zoomSound.play().catch(() => {});
+}
+
+function layoutGridChrome() {
+  if (!gridView) return;
+  const frame = getChromeFrame();
+  gridView.style.setProperty("--grid-top", `${frame.top}px`);
+  gridView.style.setProperty(
+    "--grid-bottom",
+    `${Math.max(0, window.innerHeight - frame.bottom)}px`,
+  );
+}
+
+function hideGridHoverPreview() {
+  gridHoverIndex = -1;
+  gridHoverLayer
+    .querySelectorAll(".grid-hover-preview")
+    .forEach((el) => el.classList.remove("is-visible"));
+  gridView
+    ?.querySelectorAll(".grid-index-item.is-hovered")
+    .forEach((el) => el.classList.remove("is-hovered"));
+}
+
+function hideGridOverview() {
+  hideGridHoverPreview();
+  setCursorOverGridItem(false);
+  if (gridView) {
+    gridView.classList.remove("active", "is-fading-in", "is-visible");
+  }
+  gridHoverLayer.replaceChildren();
+}
+
+/** Scale trail/grid tiles up on screens larger than the 16" design viewport. */
+function getDesktopBoxScale() {
+  const scale = Math.min(
+    window.innerWidth / CONFIG.designWidth,
+    window.innerHeight / CONFIG.designHeight,
+  );
+  return Math.max(1, scale);
+}
+
+function getDesktopBoxSize() {
+  const scale = getDesktopBoxScale();
+  const width = Math.round(CONFIG.boxWidth * scale);
+  const height = Math.round((width * CONFIG.boxHeight) / CONFIG.boxWidth);
+  return { width, height, scale };
+}
+
+function getTrailMinDist() {
+  return CONFIG.minDist * getDesktopBoxScale();
+}
+
+function syncDesktopBoxMetrics() {
+  if (state.isMobile) {
+    document.documentElement.style.setProperty(
+      "--box-w",
+      `${CONFIG.mobileBoxWidth}px`,
+    );
+    document.documentElement.style.setProperty(
+      "--box-h",
+      `${CONFIG.mobileBoxHeight}px`,
+    );
+    return;
+  }
+
+  const { width, height } = getDesktopBoxSize();
+  document.documentElement.style.setProperty("--box-w", `${width}px`);
+  document.documentElement.style.setProperty("--box-h", `${height}px`);
+
+  document.querySelectorAll(".trail-image").forEach((el) => {
+    if (
+      el.classList.contains("zoomed") ||
+      el.classList.contains("neighbor-sideways")
+    ) {
+      return;
+    }
+    el.style.width = `${width}px`;
+    el.style.height = `${height}px`;
+    const x = parseFloat(el.style.left);
+    const y = parseFloat(el.style.top);
+    if (Number.isNaN(x) || Number.isNaN(y)) return;
+    const pos = clampTrailCenter(x, y, width, height, 1);
+    el.style.left = `${pos.x}px`;
+    el.style.top = `${pos.y}px`;
+  });
+}
+
+function getGridPreviewSize() {
+  if (state.isMobile) {
+    return {
+      width: CONFIG.mobileBoxWidth,
+      height: CONFIG.mobileBoxHeight,
+    };
+  }
+  const { width, height } = getDesktopBoxSize();
+  return { width, height };
+}
+
+function clampGridPreviewPos(left, top) {
+  const chrome = getChromeFrame();
+  const { width, height } = getGridPreviewSize();
+  const minLeft = chrome.left;
+  const maxLeft = Math.max(minLeft, chrome.right - width);
+  const minTop = chrome.top;
+  const maxTop = Math.max(minTop, chrome.bottom - height);
+  return {
+    left: clamp(left, minLeft, maxLeft),
+    top: clamp(top, minTop, maxTop),
+  };
+}
+
+function pickGridPreviewPos() {
+  const chrome = getChromeFrame();
+  const { width, height } = getGridPreviewSize();
+  const minLeft = chrome.left;
+  const maxLeft = Math.max(minLeft, chrome.right - width);
+  const minTop = chrome.top;
+  const maxTop = Math.max(minTop, chrome.bottom - height);
+  return clampGridPreviewPos(
+    minLeft + Math.random() * (maxLeft - minLeft),
+    minTop + Math.random() * (maxTop - minTop),
+  );
+}
+
+function assignGridPreviewPositions() {
+  gridPreviewPositions = PROJECTS.map(() => pickGridPreviewPos());
+}
+
+function placeGridPreviewTile(tile, galleryIndex) {
+  const { width, height } = getGridPreviewSize();
+  const raw = gridPreviewPositions[galleryIndex] || pickGridPreviewPos();
+  const pos = clampGridPreviewPos(raw.left, raw.top);
+  gridPreviewPositions[galleryIndex] = pos;
+  tile.style.left = `${pos.left}px`;
+  tile.style.top = `${pos.top}px`;
+  tile.style.width = `${width}px`;
+  tile.style.height = `${height}px`;
+}
+
+function buildGridHoverPreviews() {
+  if (!gridPreviewPositions.length) assignGridPreviewPositions();
+  gridHoverLayer.replaceChildren();
+  PROJECTS.forEach((project, galleryIndex) => {
+    if (!project || project.blankCover) return;
+    const tile = document.createElement("div");
+    tile.className = "grid-hover-preview";
+    tile.dataset.galleryIndex = String(galleryIndex);
+    const img = document.createElement("img");
+    img.alt = "";
+    img.draggable = false;
+    img.decoding = "async";
+    img.src = getMobileCoverPath(project);
+    tile.appendChild(img);
+    placeGridPreviewTile(tile, galleryIndex);
+    gridHoverLayer.appendChild(tile);
+  });
+  if (!gridHoverLayer.isConnected) document.body.appendChild(gridHoverLayer);
+}
+
+const gridHoverImageCache = new Map();
+
+function preloadGridHoverImages() {
+  PROJECTS.forEach((project) => {
+    if (!project || project.blankCover) return;
+    const src = getMobileCoverPath(project);
+    if (!src || gridHoverImageCache.has(src)) return;
+    const img = new Image();
+    img.decoding = "async";
+    img.src = src;
+    gridHoverImageCache.set(src, img);
+    if (img.decode) img.decode().catch(() => {});
+  });
+}
+
+function gridHoverImageReady(galleryIndex) {
+  const project = getProjectByGalleryIndex(galleryIndex);
+  if (!project || project.blankCover) return true;
+  const src = getMobileCoverPath(project);
+  const cached = src ? gridHoverImageCache.get(src) : null;
+  if (cached?.complete && cached.naturalWidth > 0) return true;
+  const tileImg = gridHoverLayer.querySelector(
+    `.grid-hover-preview[data-gallery-index="${galleryIndex}"] img`,
+  );
+  return !!(tileImg && tileImg.complete && tileImg.naturalWidth > 0);
+}
+
+function showGridHoverPreview(galleryIndex) {
+  const project = getProjectByGalleryIndex(galleryIndex);
+  if (!project || project.blankCover) {
+    hideGridHoverPreview();
+    return;
+  }
+
+  gridHoverIndex = galleryIndex;
+  gridHoverPos = gridPreviewPositions[galleryIndex] || pickGridPreviewPos();
+  if (!gridHoverLayer.isConnected) document.body.appendChild(gridHoverLayer);
+
+  const reveal = () => {
+    if (gridHoverIndex !== galleryIndex) return;
+    gridHoverLayer.querySelectorAll(".grid-hover-preview").forEach((tile) => {
+      tile.classList.toggle(
+        "is-visible",
+        Number(tile.dataset.galleryIndex) === galleryIndex,
+      );
+    });
+  };
+
+  if (gridHoverImageReady(galleryIndex)) {
+    reveal();
+    return;
+  }
+
+  const tileImg = gridHoverLayer.querySelector(
+    `.grid-hover-preview[data-gallery-index="${galleryIndex}"] img`,
+  );
+  const done = () => reveal();
+  if (tileImg) {
+    tileImg.addEventListener("load", done, { once: true });
+    tileImg.addEventListener("error", done, { once: true });
+  } else {
+    reveal();
+  }
+}
+
+function activateGridHoverItem(item) {
+  if (!item || state.isZoomed) return;
+  const galleryIndex = Number(item.dataset.galleryIndex);
+  if (!Number.isFinite(galleryIndex)) return;
+  if (gridHoverIndex === galleryIndex && item.classList.contains("is-hovered")) {
+    return;
+  }
+  gridView
+    ?.querySelectorAll(".grid-index-item.is-hovered")
+    .forEach((el) => el.classList.remove("is-hovered"));
+  item.classList.add("is-hovered");
+  const project = getProjectByGalleryIndex(galleryIndex);
+  if (navCenter && project) navCenter.innerText = project.name;
+  showGridHoverPreview(galleryIndex);
+  playGridPianoNote(galleryIndex);
+  setCursorOverGridItem(true);
+}
+
+function layoutGridHoverPreview() {
+  gridHoverLayer.querySelectorAll(".grid-hover-preview").forEach((tile) => {
+    placeGridPreviewTile(tile, Number(tile.dataset.galleryIndex));
+  });
+  if (gridHoverIndex >= 0) {
+    gridHoverPos = gridPreviewPositions[gridHoverIndex] || gridHoverPos;
+  }
+}
+
 function updateViewModeLabel() {
   if (!navViewMode) return;
   const onGrid = isGridMode();
@@ -780,7 +1082,7 @@ function applyViewMode(mode, { persist = true } = {}) {
     if (gridView) gridView.classList.add("active");
     if (helperText) helperText.style.opacity = "0";
   } else {
-    if (gridView) gridView.classList.remove("active");
+    hideGridOverview();
     resetTrail({ respawn: true });
     updateHelperText();
   }
@@ -792,6 +1094,7 @@ function applyViewMode(mode, { persist = true } = {}) {
 
 function exitGridToTrail() {
   if (state.isZoomed) {
+    restoreGridAfterZoom = false;
     zoomOut({
       onComplete: () => {
         state.accordionMode = false;
@@ -804,8 +1107,10 @@ function exitGridToTrail() {
   }
 
   clearNeighborRails();
+  hideGridOverview();
   state.accordionMode = false;
   state.gridOverview = false;
+  document.body.classList.remove("grid-overview");
   resetInfo();
   updateViewModeLabel();
   if (!state.isMobile) resetTrail();
@@ -830,6 +1135,7 @@ function openGridView() {
   }
 
   if (state.isZoomed) {
+    restoreGridAfterZoom = false;
     zoomOut({ onComplete: show });
     return;
   }
@@ -839,78 +1145,66 @@ function openGridView() {
 
 function renderGrid() {
   if (!gridView) return;
+  hideGridHoverPreview();
   gridView.innerHTML = "";
+  layoutGridChrome();
+
+  const list = document.createElement("div");
+  list.className = "grid-index";
+
+  const makeRule = () => {
+    const rule = document.createElement("span");
+    rule.className = "grid-index-rule";
+    rule.setAttribute("aria-hidden", "true");
+    return rule;
+  };
 
   PROJECTS.forEach((project, galleryIndex) => {
-    const tile = document.createElement("button");
-    tile.type = "button";
-    tile.className = "grid-tile";
-    tile.dataset.galleryIndex = String(galleryIndex);
-    tile.dataset.boxId = String(galleryIndex + 1);
-    if (project?.id) tile.dataset.projectId = project.id;
 
-    const mediaWrap = document.createElement("div");
-    mediaWrap.className = "grid-tile-media";
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "grid-index-item";
+    item.dataset.galleryIndex = String(galleryIndex);
+    item.dataset.boxId = String(galleryIndex + 1);
+    if (project?.id) item.dataset.projectId = project.id;
+    item.textContent = project.name;
 
-    if (project.blankCover) {
-      mediaWrap.classList.add("grid-tile-blank");
-    } else {
-      const cover = document.createElement("img");
-      cover.className = "grid-tile-cover";
-      cover.alt = project.name;
-      const coverPath = getCoverPath(project);
-      cover.src = isVideoPath(coverPath)
-        ? getMobileCoverPath(project)
-        : coverPath;
-      cover.draggable = false;
-      mediaWrap.appendChild(cover);
-    }
-
-    const label = document.createElement("span");
-    label.className = "grid-tile-label";
-    label.textContent = project.name;
-
-    tile.appendChild(mediaWrap);
-    tile.appendChild(label);
-
-    tile.addEventListener("mouseenter", () => {
-      if (!state.isZoomed && navCenter) {
-        navCenter.innerText = project.name;
-      }
-      playHoverSound();
+    item.addEventListener("focus", () => {
+      activateGridHoverItem(item);
     });
 
-    tile.addEventListener("mouseleave", () => {
-      if (!state.isZoomed) resetInfo();
+    item.addEventListener("blur", () => {
+      item.classList.remove("is-hovered");
     });
 
-    tile.addEventListener("click", (e) => {
+    item.addEventListener("click", (e) => {
       e.stopPropagation();
       if (!state.hasEntered || state.isLoading || state.isZoomed) return;
-      openGridProject(galleryIndex, tile);
+      openColumnFromOverview(galleryIndex);
     });
 
-    gridView.appendChild(tile);
+    list.appendChild(item);
+    list.appendChild(makeRule());
   });
+
+  gridView.appendChild(list);
+  preloadGridHoverImages();
+  buildGridHoverPreviews();
+
+  // Follow the pointer across the list so the 1px rules never drop the hover.
+  list.onpointermove = (e) => {
+    if (state.isZoomed) return;
+    const item = e.target.closest?.(".grid-index-item");
+    if (item) activateGridHoverItem(item);
+  };
+  list.onpointerleave = () => {
+    hideGridHoverPreview();
+    setCursorOverGridItem(false);
+    if (!state.isZoomed) resetInfo();
+  };
 }
 
-function openGridProject(galleryIndex, tileEl) {
-  const rect = tileEl.getBoundingClientRect();
-  const x = rect.left + rect.width / 2;
-  const y = rect.top + rect.height / 2;
-  const boxId = galleryIndex + 1;
-
-  const container = createProjectBox(galleryIndex, x, y, boxId);
-  container.classList.add("from-grid");
-
-  if (!state.isMuted && !state.isMobile) {
-    zoomSound.currentTime = 0;
-    zoomSound.play().catch(() => {});
-  }
-
-  canvas.appendChild(container);
-  zoomIn(container, { expandToMax: true });
-}
+let edgeTickersReady = false;
 
 const checkMobile = () => {
   const wasMobile = state.isMobile;
@@ -922,7 +1216,19 @@ const checkMobile = () => {
   }
   if (wasMobile !== state.isMobile) {
     updateHelperText();
-    if (state.aboutActive) configureAboutModel();
+    if (state.aboutActive) {
+      const snakeHost = document.getElementById("about-snake");
+      if (isAboutSnakeMode()) {
+        document.body.classList.add("about-snake-mode");
+        hideAboutLoader();
+        if (snakeHost) startAboutSnake(snakeHost);
+      } else {
+        document.body.classList.remove("about-snake-mode");
+        stopAboutSnake();
+        if (!aboutModelLoaded) showAboutLoader();
+        configureAboutModel();
+      }
+    }
     if (
       state.isMobile &&
       state.hasEntered &&
@@ -933,27 +1239,37 @@ const checkMobile = () => {
       spawnMobileProjects();
     }
     if (state.viewMode === "grid") renderGrid();
+    // Ticker copy is declared later; the first mobile check runs before that.
+    if (edgeTickersReady) initEdgeTickers();
   }
 };
 checkMobile();
-activateWelcomeCursor();
+syncDesktopBoxMetrics();
 window.addEventListener("resize", () => {
   invalidateChromeInsetCache();
+  layoutAboutFireFrame();
   checkMobile();
+  syncDesktopBoxMetrics();
   if (state.isMobile && (state.gridOverview || state.accordionMode)) {
     clearNeighborRails();
+    hideGridOverview();
     state.accordionMode = false;
     state.gridOverview = false;
+    document.body.classList.remove("grid-overview");
     updateViewModeLabel();
     if (state.hasEntered && !state.aboutActive && !state.isZoomed) {
       resetTrail({ respawn: true });
     }
     return;
   }
-  if ((state.isZoomed || state.gridOverview) && !state.isMobile) {
+  if (state.gridOverview && !state.isMobile) {
+    layoutGridChrome();
+    layoutGridHoverPreview();
+  } else if (state.isZoomed && !state.isMobile) {
     layoutNeighborRails();
   }
   refreshCursorHitCaches();
+  layoutAboutFireFrame();
 });
 
 function preloadAllCovers() {
@@ -1004,10 +1320,83 @@ function preloadAllCovers() {
   });
 }
 preloadAllCovers();
+preloadGridHoverImages();
+
+let trailCoverWarm = null;
+
+function warmTrailCoverCache() {
+  if (trailCoverWarm) return trailCoverWarm;
+  const jobs = PROJECTS.map((project) => {
+    if (!project || project.blankCover) return Promise.resolve();
+    const src = getMobileCoverPath(project);
+    if (!src) return Promise.resolve();
+    const img = new Image();
+    img.decoding = "async";
+    img.src = src;
+    if (img.decode) return img.decode().catch(() => {});
+    if (img.complete) return Promise.resolve();
+    return new Promise((resolve) => {
+      img.onload = resolve;
+      img.onerror = resolve;
+    });
+  });
+  trailCoverWarm = Promise.all(jobs);
+  return trailCoverWarm;
+}
+
+warmTrailCoverCache();
 
 let lastHoverTime = 0;
 let trailDrawActive = false;
 let trailDrawTimeout = null;
+
+/** C-major scale so moving down the grid plays like a piano. */
+const GRID_PIANO_FREQS = [
+  261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25, 587.33, 659.25,
+];
+let gridPianoCtx = null;
+
+function unlockGridPiano() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return null;
+  if (!gridPianoCtx) gridPianoCtx = new Ctx();
+  if (gridPianoCtx.state === "suspended") gridPianoCtx.resume().catch(() => {});
+  return gridPianoCtx;
+}
+
+function playGridPianoNote(index) {
+  if (state.isMobile || state.isMuted) return;
+  const ctx = unlockGridPiano();
+  if (!ctx) return;
+  const freq =
+    GRID_PIANO_FREQS[index % GRID_PIANO_FREQS.length] *
+    2 ** Math.floor(index / GRID_PIANO_FREQS.length);
+  const now = ctx.currentTime;
+  const out = ctx.createGain();
+  out.gain.setValueAtTime(0.0001, now);
+  out.gain.exponentialRampToValueAtTime(0.16, now + 0.012);
+  out.gain.exponentialRampToValueAtTime(0.0001, now + 1.05);
+  out.connect(ctx.destination);
+
+  const partials = [
+    { mult: 1, gain: 1, type: "triangle" },
+    { mult: 2, gain: 0.32, type: "sine" },
+    { mult: 3, gain: 0.12, type: "sine" },
+    { mult: 4.01, gain: 0.05, type: "sine" },
+  ];
+  for (const partial of partials) {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = partial.type;
+    osc.frequency.setValueAtTime(freq * partial.mult, now);
+    gain.gain.setValueAtTime(partial.gain, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.95);
+    osc.connect(gain);
+    gain.connect(out);
+    osc.start(now);
+    osc.stop(now + 1.1);
+  }
+}
 
 function playHoverSound() {
   if (state.isMobile) return;
@@ -1164,10 +1553,39 @@ function hideAboutLoader() {
   aboutLoader.setAttribute("aria-hidden", "true");
 }
 
+function layoutAboutFireFrame() {
+  const frame = document.querySelector(".about-fire-frame");
+  if (!aboutPage || !modelViewer || !frame) return;
+  const parent = frame.offsetParent || aboutPage;
+  const parentRect = parent.getBoundingClientRect();
+  const scanRect = modelViewer.getBoundingClientRect();
+  const footerTop = footerEl?.getBoundingClientRect().top;
+  const visibleBottom =
+    Number.isFinite(footerTop) && footerTop > scanRect.top
+      ? Math.min(scanRect.bottom, footerTop)
+      : scanRect.bottom;
+  aboutPage.style.setProperty(
+    "--about-scan-top",
+    `${scanRect.top - parentRect.top}px`,
+  );
+  aboutPage.style.setProperty(
+    "--about-scan-left",
+    `${scanRect.left - parentRect.left}px`,
+  );
+  aboutPage.style.setProperty("--about-scan-w", `${scanRect.width}px`);
+  aboutPage.style.setProperty(
+    "--about-scan-h",
+    `${Math.max(0, visibleBottom - scanRect.top)}px`,
+  );
+}
+
 function configureAboutModel() {
   if (!modelViewer) return;
   modelViewer.setAttribute("camera-controls", "");
   modelViewer.setAttribute("touch-action", "none");
+  modelViewer.setAttribute("auto-rotate", "");
+  modelViewer.setAttribute("auto-rotate-delay", "400");
+  modelViewer.setAttribute("rotation-per-second", "12deg");
   modelViewer.cameraTarget = ABOUT_CAMERA_TARGET;
   if (state.isMobile) {
     modelViewer.scale = ABOUT_SCALE_MOBILE;
@@ -1181,6 +1599,7 @@ function configureAboutModel() {
   // Don't call updateFraming() — it pulls the camera back and cancels “bigger” sizing
   requestAnimationFrame(() => {
     window.dispatchEvent(new Event("resize"));
+    layoutAboutFireFrame();
   });
 }
 
@@ -1573,6 +1992,7 @@ function shuffleMobileProjects() {
   if (!state.isMobile || state.viewMode !== "trail") return;
   if (!state.hasEntered || state.isZoomed || state.aboutActive) return;
 
+  stopAllMobileGlides();
   clearShuffleGhosts();
 
   const boxes = Array.from(document.querySelectorAll(".trail-image"));
@@ -1611,6 +2031,7 @@ function spawnMobileProjects() {
   if (!state.isMobile || state.viewMode !== "trail") return;
   if (!state.hasEntered || state.isZoomed || state.aboutActive) return;
 
+  stopAllMobileGlides();
   document.querySelectorAll(".trail-image").forEach((img) => {
     unloadBoxMedia(img);
     img.remove();
@@ -1929,13 +2350,14 @@ function loadMedia(
 }
 
 /** Same caption-chrome concept as project pages (specs prefix + body). */
-const ABOUT_CAPTION = `<span class='caption-specs'>Noel Giger<span class='spec-sep'>|</span>2005<span class='spec-sep'>|</span></span>I'm a designer based in Lucern Switzerland. My practice is shaped by curiosity and my love to experiment with new technologies. I see design not only as a craft, but as a tool for dialogue and reflection. I'm fascinated by how visual language can amplify underrepresented voices, provoke thought, or make people aware of the structures that surround them. I'm always hungry for a new Project and looking forwad to new experiences.`;
+const ABOUT_CAPTION = `<span class='caption-specs'>Noel Giger<span class='spec-sep'>|</span>2005<span class='spec-sep'>|</span></span>I'm a designer based in Lucerne Switzerland. My practice is shaped by curiosity and my love to experiment with new technologies. I see design not only as a craft, but as a tool for dialogue and reflection. I'm fascinated by how visual language can amplify underrepresented voices, provoke thought, or make people aware of the structures that surround them. I'm always hungry for a new Project and looking forwad to new experiences.`;
 
 navAbout.addEventListener("click", () => {
   clearTrailBurstParticles();
   clearScaleHint();
   clearNeighborRails();
   state.accordionMode = false;
+  restoreGridAfterZoom = false;
   if (state.isZoomed) {
     state.isZoomed = false;
     state.zoomedElement = null;
@@ -1943,7 +2365,9 @@ navAbout.addEventListener("click", () => {
     navScale.style.display = "none";
   }
   canvas.classList.add("hidden-canvas");
-  if (gridView) gridView.classList.remove("active");
+  hideGridOverview();
+  state.gridOverview = false;
+  document.body.classList.remove("grid-overview");
   state.aboutActive = true;
   document.body.classList.add("about-active");
   // Desktop: about copy lives in the project caption field
@@ -1956,8 +2380,18 @@ navAbout.addEventListener("click", () => {
   setTimeout(() => {
     aboutPage.classList.add("active");
     aboutPage.scrollTop = 0;
-    if (!aboutModelLoaded) showAboutLoader();
-    configureAboutModel();
+    const snakeHost = document.getElementById("about-snake");
+    if (isAboutSnakeMode()) {
+      document.body.classList.add("about-snake-mode");
+      hideAboutLoader();
+      if (snakeHost) startAboutSnake(snakeHost);
+    } else {
+      document.body.classList.remove("about-snake-mode");
+      stopAboutSnake();
+      if (!aboutModelLoaded) showAboutLoader();
+      configureAboutModel();
+      layoutAboutFireFrame();
+    }
     setTimeout(() => (aboutPage.style.opacity = "1"), 10);
   }, 400);
 });
@@ -1968,6 +2402,8 @@ navHome.addEventListener("click", (e) => {
   if (state.aboutActive) {
     state.aboutActive = false;
     aboutPage.style.opacity = "0";
+    stopAboutSnake();
+    document.body.classList.remove("about-snake-mode");
     resetInfo();
     setTimeout(() => {
       aboutPage.classList.remove("active");
@@ -2136,13 +2572,69 @@ function getTopChromeCeilingY() {
 }
 
 /**
- * Color-emoji glyphs sit above the bottom of their layout box — nudge the
- * contact plane down so they visually rest on the 1px chrome rule.
+ * Apple Color Emoji faces sit inset inside the 1.35rem layout box, and the
+ * face is shifted up. Fractions are measured from the rendered glyph ink,
+ * using the outer edge of the last ink pixel so the face meets chrome borders.
  */
-const EMOJI_GLYPH_FLOOR_NUDGE = 3;
+const EMOJI_FACE_INSET = {
+  left: 2.296875 / 21.59375,
+  right: 1.796875 / 21.59375,
+  top: 0.796875 / 21.59375,
+  bottom: 3.296875 / 21.59375,
+};
+
+function getEmojiFaceExtents(bounds) {
+  const w = bounds.width;
+  const h = bounds.height;
+  return {
+    left: w / 2 - w * EMOJI_FACE_INSET.left,
+    right: w / 2 - w * EMOJI_FACE_INSET.right,
+    top: h / 2 - h * EMOJI_FACE_INSET.top,
+    bottom: h / 2 - h * EMOJI_FACE_INSET.bottom,
+  };
+}
+
+function emojiDevicePixelRatio() {
+  return window.devicePixelRatio || 1;
+}
+
+/** First device pixel covered by a min edge (top / left). */
+function snapEmojiEdgeFloor(css) {
+  const dpr = emojiDevicePixelRatio();
+  return Math.floor(css * dpr + 1e-4) / dpr;
+}
+
+/** First free device pixel after a max edge (bottom / right). */
+function snapEmojiEdgeCeil(css) {
+  const dpr = emojiDevicePixelRatio();
+  const v = css * dpr;
+  const nearest = Math.round(v);
+  // Integer edges end on that pixel boundary. A fractional edge paints
+  // through the nearest device pixel, so the free side starts just after it.
+  if (Math.abs(v - nearest) < 1e-6) return nearest / dpr;
+  return (nearest + 1) / dpr;
+}
+
+/** Rasterized outer pixel edges of a touching box. */
+function getEmojiPixelBox(box) {
+  return {
+    left: snapEmojiEdgeFloor(box.left),
+    top: snapEmojiEdgeFloor(box.top),
+    right: snapEmojiEdgeCeil(box.right),
+    bottom: snapEmojiEdgeCeil(box.bottom),
+  };
+}
 
 function getEmojiFloorContactY() {
-  return getBottomChromeFloorY() + EMOJI_GLYPH_FLOOR_NUDGE;
+  return snapEmojiEdgeFloor(getBottomChromeFloorY());
+}
+
+function getEmojiCeilingContactY() {
+  return snapEmojiEdgeFloor(getTopChromeCeilingY());
+}
+
+function getEmojiRightWallX() {
+  return snapEmojiEdgeCeil(window.innerWidth);
 }
 
 /**
@@ -2154,53 +2646,41 @@ function getEmojiFloorContactY() {
 function updateScaleParticlePhysics(p, bounce, w) {
   if (p.crushed) return false;
 
-  // Exact visual radius for chrome; slightly smaller only vs the project AABB
-  const rChrome = p.r;
-  const rBox = Math.max(2, p.r * 0.72);
+  const ext = p.ext;
   let hit = false;
   let forceFromAbove = false; // ceiling pushing down
   let forceFromBelow = false; // floor pushing up
   const floorY = getEmojiFloorContactY();
-  const ceilingY = getTopChromeCeilingY();
+  const ceilingY = getEmojiCeilingContactY();
 
-  const resolveBox = (box) => {
-    const r = rBox;
-    const nearestX = Math.max(box.left, Math.min(p.x, box.right));
-    const nearestY = Math.max(box.top, Math.min(p.y, box.bottom));
-    let dx = p.x - nearestX;
-    let dy = p.y - nearestY;
-    const distSq = dx * dx + dy * dy;
-    if (distSq >= r * r) return;
-
-    // Axis-aligned resolve (avoids corner multi-force wobble)
-    let side;
-    if (distSq < 0.0001) {
-      const dl = p.x - box.left;
-      const dr = box.right - p.x;
-      const dt = p.y - box.top;
-      const db = box.bottom - p.y;
-      const m = Math.min(dl, dr, dt, db);
-      side = m === dl ? "left" : m === dr ? "right" : m === dt ? "top" : "bottom";
-    } else if (Math.abs(dx) > 0.01 && Math.abs(dy) > 0.01) {
-      side = Math.abs(dx) >= Math.abs(dy) ? (dx > 0 ? "right" : "left") : dy > 0 ? "bottom" : "top";
-    } else if (Math.abs(dx) >= Math.abs(dy)) {
-      side = dx > 0 ? "right" : "left";
-    } else {
-      side = dy > 0 ? "bottom" : "top";
+  const resolveBox = (rawBox) => {
+    const box = getEmojiPixelBox(rawBox);
+    const left = p.x - ext.left;
+    const right = p.x + ext.right;
+    const top = p.y - ext.top;
+    const bottom = p.y + ext.bottom;
+    if (right <= box.left || left >= box.right || bottom <= box.top || top >= box.bottom) {
+      return;
     }
 
-    if (side === "left") {
-      p.x = box.left - r;
+    const overlapL = right - box.left;
+    const overlapR = box.right - left;
+    const overlapT = bottom - box.top;
+    const overlapB = box.bottom - top;
+    const m = Math.min(overlapL, overlapR, overlapT, overlapB);
+
+    if (m === overlapL) {
+      p.x = box.left - ext.right;
       if (p.vx > 0) p.vx = -Math.abs(p.vx) * bounce;
-    } else if (side === "right") {
-      p.x = box.right + r;
+    } else if (m === overlapR) {
+      p.x = box.right + ext.left;
       if (p.vx < 0) p.vx = Math.abs(p.vx) * bounce;
-    } else if (side === "top") {
-      p.y = box.top - r;
+    } else if (m === overlapT) {
+      p.y = box.top - ext.bottom;
       if (p.vy > 0) p.vy = -Math.abs(p.vy) * bounce;
       forceFromBelow = true; // standing on top of the project
     } else {
-      p.y = box.bottom + r;
+      p.y = box.bottom + ext.top;
       if (p.vy < 0) p.vy = Math.abs(p.vy) * bounce;
       forceFromAbove = true; // pressed under the project
     }
@@ -2215,8 +2695,8 @@ function updateScaleParticlePhysics(p, bounce, w) {
   }
 
   // Floor = caption text border when open, else bottom yellow slider outline
-  if (p.y + rChrome >= floorY) {
-    p.y = floorY - rChrome;
+  if (p.y + ext.bottom >= floorY) {
+    p.y = floorY - ext.bottom;
     if (p.vy > 0) p.vy = -Math.abs(p.vy) * bounce;
     if (Math.abs(p.vy) < 0.8) p.vy = 0;
     p.vx *= 0.92;
@@ -2225,18 +2705,17 @@ function updateScaleParticlePhysics(p, bounce, w) {
   }
 
   // Ceiling = outer bottom of the nav border-bottom outline
-  if (p.y - rChrome <= ceilingY) {
-    p.y = ceilingY + rChrome;
+  if (p.y - ext.top <= ceilingY) {
+    p.y = ceilingY + ext.top;
     if (p.vy < 0) p.vy = Math.abs(p.vy) * bounce;
     forceFromAbove = true;
     hit = true;
   }
 
-  // Two opposing vertical forces → disappear (don't keep squishing)
+  // Two opposing vertical forces → fade out (don't keep squishing)
   if (forceFromAbove && forceFromBelow) {
     p.crushed = true;
-    p.el.style.opacity = "0";
-    p.maxLife = 0;
+    if (p.fadeStartedAt == null) p.fadeStartedAt = performance.now();
     return true;
   }
 
@@ -2262,9 +2741,9 @@ function spawnScaleEmoji(emojis = SCALE_SAD_EMOJIS, opts = {}) {
   el.style.top = `${oy}px`;
   document.body.appendChild(el);
 
-  // Radius = half the laid-out emoji box (1.35rem), not a guessed shrink
   const bounds = el.getBoundingClientRect();
   const r = Math.max(bounds.width, bounds.height) / 2;
+  const ext = getEmojiFaceExtents(bounds);
 
   // Fling out from the scale button, then gravity takes over
   let vx;
@@ -2291,11 +2770,13 @@ function spawnScaleEmoji(emojis = SCALE_SAD_EMOJIS, opts = {}) {
     vx,
     vy,
     r,
+    ext,
     born: performance.now(),
     maxLife,
     lastBounceSoundAt: 0,
     fromScale: true,
     crushed: false,
+    fadeStartedAt: null,
   });
   startTrailBurstLoop();
 }
@@ -2340,72 +2821,132 @@ function getTrailObstacleRects() {
     .filter(Boolean);
 }
 
-/** Circle vs trail-box AABB — push out + bounce. Returns true if bounced. */
+/** Visible emoji face vs trail-box AABB — push out + bounce. */
 function collideParticleWithTrailBoxes(p, boxes, bounce) {
   let hit = false;
-  // Slightly smaller than visual radius so we don't ghost-bounce in empty
-  // letterbox / next to the box edge
-  const r = Math.max(2, p.r * 0.72);
+  const ext = p.ext;
   for (let b = 0; b < boxes.length; b++) {
-    const box = boxes[b];
-    const nearestX = Math.max(box.left, Math.min(p.x, box.right));
-    const nearestY = Math.max(box.top, Math.min(p.y, box.bottom));
-    let dx = p.x - nearestX;
-    let dy = p.y - nearestY;
-    const distSq = dx * dx + dy * dy;
-    if (distSq >= r * r) continue;
-
-    if (distSq < 0.0001) {
-      const dl = p.x - box.left;
-      const dr = box.right - p.x;
-      const dt = p.y - box.top;
-      const db = box.bottom - p.y;
-      const m = Math.min(dl, dr, dt, db);
-      // Prefer axis-aligned push (avoids corner “two edges” death wobble)
-      if (m === dl) {
-        p.x = box.left - r;
-        p.vx = -Math.abs(p.vx) * bounce;
-      } else if (m === dr) {
-        p.x = box.right + r;
-        p.vx = Math.abs(p.vx) * bounce;
-      } else if (m === dt) {
-        p.y = box.top - r;
-        p.vy = -Math.abs(p.vy) * bounce;
-      } else {
-        p.y = box.bottom + r;
-        p.vy = Math.abs(p.vy) * bounce;
-      }
-      hit = true;
+    const box = getEmojiPixelBox(boxes[b]);
+    const left = p.x - ext.left;
+    const right = p.x + ext.right;
+    const top = p.y - ext.top;
+    const bottom = p.y + ext.bottom;
+    if (right <= box.left || left >= box.right || bottom <= box.top || top >= box.bottom) {
       continue;
     }
 
-    const dist = Math.sqrt(distSq);
-    // Near corners: push out on the dominant axis only (no diagonal trap)
-    if (Math.abs(dx) > 0.01 && Math.abs(dy) > 0.01) {
-      if (Math.abs(dx) >= Math.abs(dy)) {
-        p.x = dx > 0 ? box.right + r : box.left - r;
-        if (p.vx * dx < 0) p.vx = -p.vx * bounce;
-      } else {
-        p.y = dy > 0 ? box.bottom + r : box.top - r;
-        if (p.vy * dy < 0) p.vy = -p.vy * bounce;
-      }
-      hit = true;
-      continue;
-    }
+    const overlapL = right - box.left;
+    const overlapR = box.right - left;
+    const overlapT = bottom - box.top;
+    const overlapB = box.bottom - top;
+    const m = Math.min(overlapL, overlapR, overlapT, overlapB);
 
-    const nx = dx / dist;
-    const ny = dy / dist;
-    const overlap = r - dist;
-    p.x += nx * overlap;
-    p.y += ny * overlap;
-    const vn = p.vx * nx + p.vy * ny;
-    if (vn < 0) {
-      p.vx -= (1 + bounce) * vn * nx;
-      p.vy -= (1 + bounce) * vn * ny;
-      hit = true;
+    if (m === overlapL) {
+      p.x = box.left - ext.right;
+      if (p.vx > 0) p.vx = -Math.abs(p.vx) * bounce;
+    } else if (m === overlapR) {
+      p.x = box.right + ext.left;
+      if (p.vx < 0) p.vx = Math.abs(p.vx) * bounce;
+    } else if (m === overlapT) {
+      p.y = box.top - ext.bottom;
+      if (p.vy > 0) p.vy = -Math.abs(p.vy) * bounce;
+    } else {
+      p.y = box.bottom + ext.top;
+      if (p.vy < 0) p.vy = Math.abs(p.vy) * bounce;
     }
+    hit = true;
   }
   return hit;
+}
+
+/** Free spans left after subtracting blocked intervals from [min, max]. */
+function emojiFreeSpans(min, max, blocks) {
+  const cuts = [];
+  for (let i = 0; i < blocks.length; i++) {
+    const a = Math.max(min, blocks[i][0]);
+    const b = Math.min(max, blocks[i][1]);
+    if (b > a) cuts.push([a, b]);
+  }
+  cuts.sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (let i = 0; i < cuts.length; i++) {
+    const cut = cuts[i];
+    const last = merged[merged.length - 1];
+    if (!last || cut[0] > last[1]) merged.push([cut[0], cut[1]]);
+    else last[1] = Math.max(last[1], cut[1]);
+  }
+  const free = [];
+  let cursor = min;
+  for (let i = 0; i < merged.length; i++) {
+    if (merged[i][0] > cursor) free.push([cursor, merged[i][0]]);
+    cursor = Math.max(cursor, merged[i][1]);
+  }
+  if (cursor < max) free.push([cursor, max]);
+  return free;
+}
+
+function emojiPocketSize(free, edge, side) {
+  const eps = 0.01;
+  for (let i = 0; i < free.length; i++) {
+    if (side < 0 && Math.abs(free[i][1] - edge) <= eps) return free[i][1] - free[i][0];
+    if (side > 0 && Math.abs(free[i][0] - edge) <= eps) return free[i][1] - free[i][0];
+  }
+  return 0;
+}
+
+/** True when this axis has no pocket large enough for the emoji. */
+function emojiAxisSqueezed(center, faceSize, blocks, min, max) {
+  const eps = 0.01;
+  let hosts = 0;
+  let host = null;
+  for (let i = 0; i < blocks.length; i++) {
+    if (center > blocks[i][0] + eps && center < blocks[i][1] - eps) {
+      hosts += 1;
+      host = blocks[i];
+    }
+  }
+  if (hosts > 1) return true;
+
+  const free = emojiFreeSpans(min, max, blocks);
+  if (!host) {
+    for (let i = 0; i < free.length; i++) {
+      if (center >= free[i][0] - eps && center <= free[i][1] + eps) {
+        return free[i][1] - free[i][0] < faceSize - eps;
+      }
+    }
+    return true;
+  }
+
+  // Center is inside one cover: it can still pop out the nearer side
+  // unless that side's pocket is smaller than the face.
+  const towardStart = center - host[0] <= host[1] - center;
+  const pocket = towardStart
+    ? emojiPocketSize(free, host[0], -1)
+    : emojiPocketSize(free, host[1], 1);
+  return pocket < faceSize - eps;
+}
+
+/** Mobile: emoji is trapped in a gap smaller than its face. */
+function isMobileEmojiSqueezed(p, boxes, floorY, ceilingY, rightWallX) {
+  const left = p.x - p.ext.left;
+  const right = p.x + p.ext.right;
+  const top = p.y - p.ext.top;
+  const bottom = p.y + p.ext.bottom;
+  const faceH = bottom - top;
+  const faceW = right - left;
+  const xBlocks = [];
+  const yBlocks = [];
+
+  for (let i = 0; i < boxes.length; i++) {
+    const box = getEmojiPixelBox(boxes[i]);
+    if (right > box.left && left < box.right) xBlocks.push([box.top, box.bottom]);
+    if (bottom > box.top && top < box.bottom) yBlocks.push([box.left, box.right]);
+  }
+
+  return (
+    emojiAxisSqueezed(p.y, faceH, xBlocks, ceilingY, floorY) ||
+    emojiAxisSqueezed(p.x, faceW, yBlocks, 0, rightWallX)
+  );
 }
 
 /** Real notification sample — pooled + rate-limited (high-velocity bounces only). */
@@ -2447,9 +2988,9 @@ function spawnTrailBurstParticle(cx, cy, emojis, gen) {
   el.style.top = `${cy}px`;
   document.body.appendChild(el);
 
-  // Radius = half the laid-out emoji box (exact CSS size)
   const bounds = el.getBoundingClientRect();
   const r = Math.max(bounds.width, bounds.height) / 2;
+  const ext = getEmojiFaceExtents(bounds);
 
   const angle = Math.random() * Math.PI * 2;
   const speed = 4.2 + Math.random() * 8.5;
@@ -2465,9 +3006,11 @@ function spawnTrailBurstParticle(cx, cy, emojis, gen) {
     vx: Math.cos(angle) * speed,
     vy: Math.sin(angle) * speed,
     r,
+    ext,
     born: performance.now(),
     maxLife,
     lastBounceSoundAt: 0,
+    fadeStartedAt: null,
   });
   startTrailBurstLoop();
 }
@@ -2501,6 +3044,8 @@ function clearTrailBurstParticles() {
   }
 }
 
+const EMOJI_FADE_MS = 420;
+
 function startTrailBurstLoop() {
   if (trailBurstRaf) return;
   trailBurstLastTs = performance.now();
@@ -2510,74 +3055,108 @@ function startTrailBurstLoop() {
     trailBurstLastTs = now;
     bounceSoundsThisFrame = 0;
     const w = window.innerWidth;
-    const h = window.innerHeight;
     const bounce = 0.78;
     const friction = Math.pow(0.985, dt);
     const boxes = getTrailObstacleRects();
     const floorY = getEmojiFloorContactY();
-    const ceilingY = getTopChromeCeilingY();
+    const ceilingY = getEmojiCeilingContactY();
+    const rightWallX = getEmojiRightWallX();
 
     for (let i = trailBurstParticles.length - 1; i >= 0; i--) {
       const p = trailBurstParticles[i];
       const age = now - p.born;
-      p.vy += 0.15 * dt;
-      p.vx *= friction;
-      p.vy *= friction;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
 
-      let bounced = false;
-
-      if (p.fromScale) {
-        bounced = updateScaleParticlePhysics(p, bounce, w);
-
-        if (!p.crushed) {
-          if (p.x < p.r) {
-            p.x = p.r;
-            p.vx = Math.abs(p.vx) * bounce;
-            bounced = true;
-          } else if (p.x > w - p.r) {
-            p.x = w - p.r;
-            p.vx = -Math.abs(p.vx) * bounce;
-            bounced = true;
-          }
-        }
-      } else {
-        bounced = collideParticleWithTrailBoxes(p, boxes, bounce);
-
-        if (p.x < p.r) {
-          p.x = p.r;
-          p.vx = Math.abs(p.vx) * bounce;
-          bounced = true;
-        } else if (p.x > w - p.r) {
-          p.x = w - p.r;
-          p.vx = -Math.abs(p.vx) * bounce;
-          bounced = true;
-        }
-        // Bounce on chrome borders (same lines as the yellow sliders)
-        if (p.y - p.r < ceilingY) {
-          p.y = ceilingY + p.r;
-          p.vy = Math.abs(p.vy) * bounce;
-          bounced = true;
-        } else if (p.y + p.r > floorY) {
-          p.y = floorY - p.r;
-          p.vy = -Math.abs(p.vy) * bounce;
-          bounced = true;
-        }
+      if (p.fadeStartedAt == null && (p.crushed || age >= p.maxLife)) {
+        p.fadeStartedAt = now;
       }
 
-      if (bounced && !p.crushed) maybePlayBounceSound(p, now);
-
-      if (p.crushed || age >= p.maxLife) {
+      if (
+        p.fadeStartedAt == null &&
+        state.isMobile &&
+        !p.fromScale &&
+        isMobileEmojiSqueezed(p, boxes, floorY, ceilingY, rightWallX)
+      ) {
         p.el.remove();
         trailBurstParticles.splice(i, 1);
         continue;
       }
 
-      const snapOff = age > p.maxLife - 50;
+      if (p.fadeStartedAt == null) {
+        p.vy += 0.15 * dt;
+        p.vx *= friction;
+        p.vy *= friction;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+
+        let bounced = false;
+
+        if (p.fromScale) {
+          bounced = updateScaleParticlePhysics(p, bounce, w);
+
+          if (!p.crushed) {
+            if (p.x - p.ext.left < 0) {
+              p.x = p.ext.left;
+              p.vx = Math.abs(p.vx) * bounce;
+              bounced = true;
+            } else if (p.x + p.ext.right > rightWallX) {
+              p.x = rightWallX - p.ext.right;
+              p.vx = -Math.abs(p.vx) * bounce;
+              bounced = true;
+            }
+          }
+        } else {
+          bounced = collideParticleWithTrailBoxes(p, boxes, bounce);
+
+          if (p.x - p.ext.left < 0) {
+            p.x = p.ext.left;
+            p.vx = Math.abs(p.vx) * bounce;
+            bounced = true;
+          } else if (p.x + p.ext.right > rightWallX) {
+            p.x = rightWallX - p.ext.right;
+            p.vx = -Math.abs(p.vx) * bounce;
+            bounced = true;
+          }
+          // Bounce on chrome borders (same lines as the yellow sliders)
+          if (p.y - p.ext.top < ceilingY) {
+            p.y = ceilingY + p.ext.top;
+            p.vy = Math.abs(p.vy) * bounce;
+            bounced = true;
+          } else if (p.y + p.ext.bottom > floorY) {
+            p.y = floorY - p.ext.bottom;
+            p.vy = -Math.abs(p.vy) * bounce;
+            bounced = true;
+          }
+        }
+
+        if (bounced && !p.crushed) maybePlayBounceSound(p, now);
+        if (
+          state.isMobile &&
+          !p.fromScale &&
+          isMobileEmojiSqueezed(p, boxes, floorY, ceilingY, rightWallX)
+        ) {
+          p.el.remove();
+          trailBurstParticles.splice(i, 1);
+          continue;
+        }
+        if (p.fadeStartedAt == null && p.crushed) p.fadeStartedAt = now;
+      }
+
+      if (p.fadeStartedAt != null) {
+        const t = Math.min(1, (now - p.fadeStartedAt) / EMOJI_FADE_MS);
+        p.el.style.left = `${p.x}px`;
+        p.el.style.top = `${p.y}px`;
+        p.el.style.opacity = String(1 - t);
+        p.el.style.transform = "translate(-50%, -50%)";
+        if (t >= 1) {
+          p.el.remove();
+          trailBurstParticles.splice(i, 1);
+        }
+        continue;
+      }
+
       p.el.style.left = `${p.x}px`;
       p.el.style.top = `${p.y}px`;
-      p.el.style.opacity = snapOff ? "0" : "1";
+      p.el.style.opacity = "1";
       p.el.style.transform = "translate(-50%, -50%)";
     }
 
@@ -2837,17 +3416,18 @@ function expandToMaxFit(el, onComplete) {
     onComplete?.();
     return;
   }
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      let safety = 0;
-      while (applyScaleStep(el) && safety < 24) {
-        safety++;
-      }
-      if (onComplete) {
-        setTimeout(onComplete, 550);
-      }
-    });
-  });
+  const reqId = state.slideRequestId;
+  const STEP_MS = 540;
+  const step = () => {
+    if (reqId !== state.slideRequestId || state.zoomedElement !== el) return;
+    if (applyScaleStep(el)) {
+      setTimeout(step, STEP_MS);
+      return;
+    }
+    onComplete?.();
+  };
+  // Wait for the first zoom (or previous scale step) so edge hits are measured
+  setTimeout(step, STEP_MS);
 }
 
 function mountEmbed(element, project) {
@@ -2931,6 +3511,8 @@ document.addEventListener(
       }
       if (state.isLoading) return;
 
+      setCursorOverGridItem(!!target?.closest?.(".grid-index-item"));
+
       let glyph = "plus";
       let rotation = 0;
       const nearScale = isNearScaleButton(cx, cy);
@@ -2980,14 +3562,15 @@ document.addEventListener(
       setCursorGlyph(glyph);
       setCursorRotation(rotation);
 
-      if (
-        state.viewMode === "trail" &&
-        !state.isZoomed &&
-        !state.accordionMode &&
-        !tickerOpenLock
-      ) {
+      if (!isTrailDrawBlocked()) {
+        if (!trailPointerSeeded) {
+          trailPointerSeeded = true;
+          state.lastX = cx;
+          state.lastY = cy;
+          return;
+        }
         const dist = Math.hypot(cx - state.lastX, cy - state.lastY);
-        if (dist > CONFIG.minDist) {
+        if (dist > getTrailMinDist()) {
           pendingTrailPoint = { x: cx, y: cy };
           state.lastX = cx;
           state.lastY = cy;
@@ -3005,7 +3588,7 @@ document.addEventListener(
 // Trail boxes off the pointer path entirely
 setInterval(() => {
   if (!pendingTrailPoint || state.isMobile) return;
-  if (state.isZoomed || state.accordionMode || tickerOpenLock) {
+  if (isTrailDrawBlocked()) {
     pendingTrailPoint = null;
     return;
   }
@@ -3065,30 +3648,17 @@ document.addEventListener(
 function handleTrailLogic(cx, cy) {
   if (!state.hasEntered) return;
   if (state.isMobile) return;
-  if (state.viewMode !== "trail") return;
-  if (
-    state.isZoomed ||
-    state.accordionMode ||
-    tickerOpenLock ||
-    canvas.classList.contains("hidden-canvas")
-  ) {
-    return;
-  }
+  if (isTrailDrawBlocked()) return;
   if (!state.hasMoved) {
     helperText.style.opacity = "0";
     state.hasMoved = true;
   }
   const dist = Math.hypot(cx - state.lastX, cy - state.lastY);
-  const limit = CONFIG.minDist;
+  const limit = getTrailMinDist();
   if (dist > limit) {
     // Near chrome edges: still drop, but snap center so the box stays inside
-    const { x, y } = clampTrailCenter(
-      cx,
-      cy,
-      CONFIG.boxWidth,
-      CONFIG.boxHeight,
-      1,
-    );
+    const { width, height } = getDesktopBoxSize();
+    const { x, y } = clampTrailCenter(cx, cy, width, height, 1);
     createBox(x, y);
     state.lastX = cx;
     state.lastY = cy;
@@ -3405,6 +3975,120 @@ function stopAllHoverScrubs() {
 /** Mobile trail: drag boxes around to dig through the pile */
 let mobileTrailZ = 4000;
 
+/** Air-hockey glide after a mobile cover is flicked. Velocity is px/s. */
+const mobileGlides = new Map();
+let mobileGlideRaf = 0;
+let mobileGlideLastTs = 0;
+const MOBILE_GLIDE_FRICTION = 0.78;
+const MOBILE_GLIDE_MIN_SPEED = 10;
+const MOBILE_GLIDE_MAX_SPEED = 2400;
+const MOBILE_GLIDE_BOUNCE = 0.78;
+
+function stopMobileGlide(el) {
+  if (!el) return;
+  mobileGlides.delete(el);
+  if (!el.isConnected) return;
+  el.dataset.originX = String(parseFloat(el.style.left) || 0);
+  el.dataset.originY = String(parseFloat(el.style.top) || 0);
+  el.classList.remove("trail-dragging", "no-transition");
+}
+
+function stopAllMobileGlides() {
+  [...mobileGlides.keys()].forEach((el) => stopMobileGlide(el));
+  if (mobileGlideRaf) {
+    cancelAnimationFrame(mobileGlideRaf);
+    mobileGlideRaf = 0;
+  }
+  mobileGlideLastTs = 0;
+}
+
+function startMobileGlide(el, vx, vy) {
+  const speed = Math.hypot(vx, vy);
+  if (!el || speed < MOBILE_GLIDE_MIN_SPEED) {
+    stopMobileGlide(el);
+    return;
+  }
+  const scale = Math.min(1, MOBILE_GLIDE_MAX_SPEED / speed);
+  mobileGlides.set(el, { vx: vx * scale, vy: vy * scale });
+  el.classList.add("trail-dragging", "no-transition");
+  if (!mobileGlideRaf) {
+    mobileGlideLastTs = 0;
+    mobileGlideRaf = requestAnimationFrame(tickMobileGlides);
+  }
+}
+
+function bounceMobileGlide(el, body, bounds) {
+  let x = parseFloat(el.style.left) || 0;
+  let y = parseFloat(el.style.top) || 0;
+  if (x < bounds.minX) {
+    x = bounds.minX;
+    body.vx = Math.abs(body.vx) * MOBILE_GLIDE_BOUNCE;
+  } else if (x > bounds.maxX) {
+    x = bounds.maxX;
+    body.vx = -Math.abs(body.vx) * MOBILE_GLIDE_BOUNCE;
+  }
+  if (y < bounds.minY) {
+    y = bounds.minY;
+    body.vy = Math.abs(body.vy) * MOBILE_GLIDE_BOUNCE;
+  } else if (y > bounds.maxY) {
+    y = bounds.maxY;
+    body.vy = -Math.abs(body.vy) * MOBILE_GLIDE_BOUNCE;
+  }
+  el.style.left = `${x}px`;
+  el.style.top = `${y}px`;
+}
+
+function tickMobileGlides(ts) {
+  mobileGlideRaf = 0;
+  if (!state.isMobile || state.isZoomed || state.aboutActive) {
+    stopAllMobileGlides();
+    return;
+  }
+  const dt = mobileGlideLastTs
+    ? Math.min(0.032, (ts - mobileGlideLastTs) / 1000)
+    : 0.016;
+  mobileGlideLastTs = ts;
+  const damp = Math.pow(MOBILE_GLIDE_FRICTION, dt);
+  const bounds = getMobileLayoutBounds();
+
+  [...mobileGlides.entries()].forEach(([el, body]) => {
+    if (!el.isConnected) {
+      mobileGlides.delete(el);
+      return;
+    }
+    body.vx *= damp;
+    body.vy *= damp;
+    const x = (parseFloat(el.style.left) || 0) + body.vx * dt;
+    const y = (parseFloat(el.style.top) || 0) + body.vy * dt;
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
+    bounceMobileGlide(el, body, bounds);
+    if (Math.hypot(body.vx, body.vy) < MOBILE_GLIDE_MIN_SPEED) {
+      stopMobileGlide(el);
+    }
+  });
+
+  if (mobileGlides.size) {
+    mobileGlideRaf = requestAnimationFrame(tickMobileGlides);
+  } else {
+    mobileGlideLastTs = 0;
+  }
+}
+
+function releaseVelocity(samples) {
+  if (samples.length < 2) return { vx: 0, vy: 0 };
+  const last = samples[samples.length - 1];
+  const recent = samples.filter((sample) => last.t - sample.t <= 120);
+  const windowed = recent.length >= 2 ? recent : samples.slice(-4);
+  const first = windowed[0];
+  const dt = (last.t - first.t) / 1000;
+  if (dt <= 0.012) return { vx: 0, vy: 0 };
+  return {
+    vx: (last.x - first.x) / dt,
+    vy: (last.y - first.y) / dt,
+  };
+}
+
 function attachMobileTrailDrag(el) {
   let tracking = false;
   let dragging = false;
@@ -3412,6 +4096,7 @@ function attachMobileTrailDrag(el) {
   let startY = 0;
   let origLeft = 0;
   let origTop = 0;
+  let samples = [];
 
   const clampPos = (nx, ny) =>
     clampTrailCenter(
@@ -3428,6 +4113,7 @@ function attachMobileTrailDrag(el) {
       if (!state.isMobile || state.isZoomed || state.aboutActive) return;
       if (state.viewMode !== "trail") return;
       if (e.touches.length !== 1) return;
+      stopMobileGlide(el);
       const t = e.touches[0];
       tracking = true;
       dragging = false;
@@ -3435,6 +4121,7 @@ function attachMobileTrailDrag(el) {
       startY = t.clientY;
       origLeft = parseFloat(el.style.left) || 0;
       origTop = parseFloat(el.style.top) || 0;
+      samples = [{ x: origLeft, y: origTop, t: performance.now() }];
     },
     { passive: true },
   );
@@ -3459,6 +4146,8 @@ function attachMobileTrailDrag(el) {
       const { x, y } = clampPos(origLeft + dx, origTop + dy);
       el.style.left = `${x}px`;
       el.style.top = `${y}px`;
+      samples.push({ x, y, t: performance.now() });
+      if (samples.length > 12) samples.shift();
     },
     { passive: false },
   );
@@ -3466,13 +4155,21 @@ function attachMobileTrailDrag(el) {
   const endDrag = () => {
     if (!tracking) return;
     if (dragging) {
-      el.dataset.originX = String(parseFloat(el.style.left) || 0);
-      el.dataset.originY = String(parseFloat(el.style.top) || 0);
-      el.classList.remove("trail-dragging", "no-transition");
+      let { vx, vy } = releaseVelocity(samples);
+      const last = samples[samples.length - 1];
+      const idle = last ? performance.now() - last.t : 0;
+      if (idle > 45) {
+        const fade = Math.max(0, 1 - (idle - 45) / 140);
+        vx *= fade;
+        vy *= fade;
+      }
+      el.classList.remove("trail-dragging");
       touchMoved = true;
+      startMobileGlide(el, vx, vy);
     }
     tracking = false;
     dragging = false;
+    samples = [];
   };
 
   el.addEventListener("touchend", endDrag);
@@ -3495,8 +4192,9 @@ function createProjectBox(galleryIndex, x, y, boxId, options = {}) {
     playHoverSound();
   });
 
-  const width = state.isMobile ? CONFIG.mobileBoxWidth : CONFIG.boxWidth;
-  const height = state.isMobile ? CONFIG.mobileBoxHeight : CONFIG.boxHeight;
+  const desktopSize = getDesktopBoxSize();
+  const width = state.isMobile ? CONFIG.mobileBoxWidth : desktopSize.width;
+  const height = state.isMobile ? CONFIG.mobileBoxHeight : desktopSize.height;
   container.style.width = width + "px";
   container.style.height = height + "px";
   container.style.setProperty(
@@ -3600,11 +4298,13 @@ function createProjectBox(galleryIndex, x, y, boxId, options = {}) {
 }
 
 function createBox(x, y) {
+  if (isTrailDrawBlocked()) return;
   const trailMax = Math.min(CONFIG.maxImages, PROJECTS.length);
   if (state.count >= trailMax) return;
   state.count++;
   const galleryIndex = (state.count - 1) % GALLERIES.length;
-  const pos = clampTrailCenter(x, y, CONFIG.boxWidth, CONFIG.boxHeight, 1);
+  const { width, height } = getDesktopBoxSize();
+  const pos = clampTrailCenter(x, y, width, height, 1);
   const container = createProjectBox(
     galleryIndex,
     pos.x,
@@ -3919,10 +4619,8 @@ function buildNeighborRails(openGalleryIndex, options = {}) {
 
 function layoutNeighborRails() {
   if (state.gridOverview) {
-    applyAccordionLayout(0, "equal", false);
-    neighborRailStrip?.querySelectorAll(".neighbor-cover").forEach((cover) => {
-      cover.classList.remove("is-open-slot", "is-before-open");
-    });
+    layoutGridChrome();
+    layoutGridHoverPreview();
     return;
   }
   if (!state.isZoomed || !state.zoomedElement) return;
@@ -4323,6 +5021,7 @@ function openNeighborProject(galleryIndex) {
 
 function zoomIn(element, options = {}) {
   const { expandToMax = false, accordion = false } = options;
+  stopAllMobileGlides();
   clearTrailBurstParticles();
   stopAllHoverScrubs();
   clearNeighborRails();
@@ -4441,76 +5140,87 @@ function zoomIn(element, options = {}) {
     return;
   }
 
-  const bounds = getZoomFitBounds();
-  const currentW = parseFloat(element.style.width);
-  const currentH = parseFloat(element.style.height);
-  const centerX = parseFloat(element.style.left);
-  const centerY = parseFloat(element.style.top);
+  const finishDesktopOpen = () => {
+    if (state.zoomedElement !== element || !element.isConnected) return;
 
-  const finalScale = Math.min(
-    (centerY - bounds.top) / (currentH / 2),
-    (bounds.bottom - centerY) / (currentH / 2),
-    (centerX - bounds.left) / (currentW / 2),
-    (bounds.right - centerX) / (currentW / 2),
-  );
+    const bounds = getZoomFitBounds();
+    const currentW = parseFloat(element.style.width);
+    const currentH = parseFloat(element.style.height);
+    const centerX = parseFloat(element.style.left);
+    const centerY = parseFloat(element.style.top);
 
-  state.currentScale = finalScale;
-  state.initialScale = finalScale;
-  state.currentTx = 0;
-  state.currentTy = 0;
+    const finalScale = Math.min(
+      (centerY - bounds.top) / (currentH / 2),
+      (bounds.bottom - centerY) / (currentH / 2),
+      (centerX - bounds.left) / (currentW / 2),
+      (bounds.right - centerX) / (currentW / 2),
+    );
 
-  const distTop = (centerY - bounds.top) / (currentH / 2);
-  const distBottom = (bounds.bottom - centerY) / (currentH / 2);
-  const distLeft = (centerX - bounds.left) / (currentW / 2);
-  const distRight = (bounds.right - centerX) / (currentW / 2);
+    state.currentScale = finalScale;
+    state.initialScale = finalScale;
+    state.currentTx = 0;
+    state.currentTy = 0;
 
-  let anchor = "";
-  if (Math.abs(finalScale - distTop) < 0.01) anchor = "top";
-  else if (Math.abs(finalScale - distBottom) < 0.01) anchor = "bottom";
-  else if (Math.abs(finalScale - distLeft) < 0.01) anchor = "left";
-  else if (Math.abs(finalScale - distRight) < 0.01) anchor = "right";
-  state.anchorEdge = anchor;
+    const distTop = (centerY - bounds.top) / (currentH / 2);
+    const distBottom = (bounds.bottom - centerY) / (currentH / 2);
+    const distLeft = (centerX - bounds.left) / (currentW / 2);
+    const distRight = (bounds.right - centerX) / (currentW / 2);
 
-  element.style.setProperty("--target-scale", finalScale);
-  element.style.setProperty("--tx", "0px");
-  element.style.setProperty("--ty", "0px");
-  element.classList.add("zoomed");
+    let anchor = "";
+    if (Math.abs(finalScale - distTop) < 0.01) anchor = "top";
+    else if (Math.abs(finalScale - distBottom) < 0.01) anchor = "bottom";
+    else if (Math.abs(finalScale - distLeft) < 0.01) anchor = "left";
+    else if (Math.abs(finalScale - distRight) < 0.01) anchor = "right";
+    state.anchorEdge = anchor;
 
-  if (isEmbed) {
-    expandToMaxFit(element, () => {
-      mountEmbed(element, project);
-      showNeighborRailsForOpen();
+    element.style.setProperty("--target-scale", finalScale);
+    element.style.setProperty("--tx", "0px");
+    element.style.setProperty("--ty", "0px");
+    element.classList.add("zoomed");
+
+    if (isEmbed) {
+      expandToMaxFit(element, () => {
+        mountEmbed(element, project);
+        showNeighborRailsForOpen();
+        refreshCursorHitCaches();
+      });
+      navScale.style.display = "block";
+      resetScaleHintSession();
       refreshCursorHitCaches();
-    });
+      return;
+    }
+
+    if (expandToMax) {
+      expandToMaxFit(element, () => {
+        showNeighborRailsForOpen();
+        refreshCursorHitCaches();
+      });
+    } else if (state.accordionMode) {
+      showNeighborRailsForOpen();
+    }
+
     navScale.style.display = "block";
     resetScaleHintSession();
     refreshCursorHitCaches();
-    return;
-  }
+  };
 
-  if (expandToMax) {
-    expandToMaxFit(element, () => {
-      showNeighborRailsForOpen();
-      refreshCursorHitCaches();
+  // Caption must be laid out before we measure; lift first if the tile sits on the text.
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      liftBoxAboveCaption(element).then(finishDesktopOpen);
     });
-  } else if (state.accordionMode) {
-    showNeighborRailsForOpen();
-  }
-
-  navScale.style.display = "block";
-  resetScaleHintSession();
-  refreshCursorHitCaches();
+  });
 }
 
-/** Nav grid: side-by-side strip with every column closed. */
-function showEqualProjectStrip() {
+/** Nav grid: centered project list. Hover reveals the cover in leftover space. */
+function showEqualProjectStrip({ fadeIn = false } = {}) {
   if (state.isMobile) return;
-  if (gridView) gridView.classList.remove("active");
   clearNeighborRails();
   clearTrailForTickerOpen();
   clearScaleHint();
   hideSwipeHint();
   resetInfo();
+  hideGridHoverPreview();
 
   state.gridOverview = true;
   state.accordionMode = true;
@@ -4521,98 +5231,97 @@ function showEqualProjectStrip() {
   document.body.classList.remove("zoomed-active");
   if (navScale) navScale.style.display = "none";
 
-  if (!state.isMuted) {
-    zoomSound.currentTime = 0;
-    zoomSound.play().catch(() => {});
-  }
-
-  const layout = getAccordionSlots(0, "equal");
-  neighborRailStrip?.classList.add("no-transition");
-  buildNeighborRails(0, {
-    pinOpen: false,
-    mode: "equal",
-    clearOpenSlot: true,
-  });
-
-  if (neighborRailStrip) {
-    // Full frame from the start — covers are visually squeezed, then open upward
-    neighborRailStrip.style.left = `${layout.left}px`;
-    neighborRailStrip.style.width = `${layout.totalW}px`;
-    neighborRailStrip.style.top = `${layout.top}px`;
-    neighborRailStrip.style.height = `${layout.totalH}px`;
-
-    const covers = [
-      ...neighborRailStrip.querySelectorAll(".neighbor-cover"),
-    ];
-    covers.forEach((cover) => {
-      cover.style.transformOrigin = "50% 100%";
-      cover.style.transform = "scaleY(0.001)";
-      cover.style.transition = "none";
-    });
-    void neighborRailStrip.offsetWidth;
-    neighborRailStrip.classList.remove("no-transition");
-    covers.forEach((cover) => {
-      cover.style.transition = `transform ${ACCORDION_INTRO_MS}ms cubic-bezier(0.45, 0, 0.2, 1)`;
-      cover.style.transform = "scaleY(1)";
-    });
-    window.setTimeout(() => {
-      if (!neighborRailStrip || !state.gridOverview) return;
-      covers.forEach((cover) => {
-        cover.style.transition = "";
-        cover.style.transform = "";
-        cover.style.transformOrigin = "";
+  assignGridPreviewPositions();
+  renderGrid();
+  if (gridView) {
+    gridView.classList.remove("is-fading-in", "is-visible");
+    gridView.classList.add("active");
+    if (fadeIn) {
+      gridView.classList.add("is-fading-in");
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (!state.gridOverview || !gridView) return;
+          gridView.classList.add("is-visible");
+        });
       });
-      applyAccordionLayout(0, "equal", false);
-      neighborRailStrip.querySelectorAll(".neighbor-cover").forEach((cover) => {
-        cover.classList.remove("is-open-slot", "is-before-open");
-      });
-    }, ACCORDION_INTRO_MS + 40);
+    } else {
+      gridView.classList.add("is-visible");
+    }
   }
+  if (helperText) helperText.style.opacity = "0";
   updateViewModeLabel();
 }
 
-/** Open one slot from the closed grid into the same accordion used by marquees. */
+const CAPTION_LIFT_HOLD_MS = 280;
+const CAPTION_LIFT_MS = 760;
+
+/** If an open tile sits in the caption band, hold, then slide it up to the text border. */
+function liftBoxAboveCaption(box) {
+  return new Promise((resolve) => {
+    if (!box?.isConnected || state.isMobile) {
+      resolve();
+      return;
+    }
+
+    invalidateChromeInsetCache();
+    const bounds = getZoomFitBounds();
+    const rect = box.getBoundingClientRect();
+    if (rect.bottom <= bounds.bottom + 0.5) {
+      resolve();
+      return;
+    }
+
+    const overlap = rect.bottom - bounds.bottom;
+    const halfH = rect.height / 2;
+    const currentTop = parseFloat(box.style.top);
+    const nextTop = Math.max(bounds.top + halfH, currentTop - overlap);
+    if (Number.isNaN(currentTop) || Math.abs(nextTop - currentTop) < 0.5) {
+      resolve();
+      return;
+    }
+
+    const startLift = () => {
+      if (!box.isConnected || state.zoomedElement !== box) {
+        resolve();
+        return;
+      }
+      box.classList.add("is-lifting");
+      box.style.top = `${nextTop}px`;
+      window.setTimeout(() => {
+        box.classList.remove("is-lifting");
+        resolve();
+      }, CAPTION_LIFT_MS);
+    };
+
+    window.setTimeout(startLift, CAPTION_LIFT_HOLD_MS);
+  });
+}
+
+/** Open a project from the grid list with the same scale-to-fit zoom as trail tiles. */
 function openColumnFromOverview(galleryIndex) {
   if (state.isMobile || neighborSwitchLock) return;
   if (!state.gridOverview) return;
   if (galleryIndex < 0 || galleryIndex >= PROJECTS.length) return;
 
-  neighborSwitchLock = true;
+  const size = getGridPreviewSize();
+  const origin =
+    gridPreviewPositions[galleryIndex] || gridHoverPos || pickGridPreviewPos();
+  const cx = origin.left + size.width / 2;
+  const cy = origin.top + size.height / 2;
+
+  hideGridOverview();
   state.gridOverview = false;
+  state.accordionMode = false;
+  restoreGridAfterZoom = true;
+  pendingTrailPoint = null;
   document.body.classList.remove("grid-overview");
-  state.accordionMode = true;
-  updateViewModeLabel();
-  state.isZoomed = true;
-  state.currentGalleryIndex = galleryIndex;
-  state.currentSlideIndex = 0;
-  state.slideRequestId = (state.slideRequestId || 0) + 1;
-  document.body.classList.add("zoomed-active");
-  if (!state.isMobile) navScale.style.display = "block";
-  resetScaleHintSession();
+  playProjectOpenSound();
 
-  if (!state.isMuted) {
-    zoomSound.currentTime = 0;
-    zoomSound.play().catch(() => {});
-  }
+  const box = createProjectBox(galleryIndex, cx, cy, galleryIndex + 1);
+  box.classList.add("from-grid");
+  canvas.appendChild(box);
 
-  // Caption + equal strip height move together (text rises, columns squeeze up).
-  // Horizontal expand of the clicked column runs after that settle.
-  settleCaptionForGallery(galleryIndex, galleryIndex, {
-    layoutBand: true,
-    bandMode: "equal",
-    pinOpen: false,
-  }).then(() => {
-    if (!state.accordionMode || state.currentGalleryIndex !== galleryIndex) {
-      neighborSwitchLock = false;
-      return;
-    }
-    // Stay in equal columns (no open-slot flash) until expand morph starts
-    neighborRailStrip?.querySelectorAll(".neighbor-cover").forEach((cover) => {
-      cover.classList.remove("is-open-slot", "is-before-open");
-    });
-    expandAccordionFromEqual(galleryIndex);
-    neighborSwitchLock = false;
-  });
+  zoomIn(box);
 }
 
 /**
@@ -5060,6 +5769,12 @@ function zoomOut(options = {}) {
   hideSwipeHint();
   clearTrailBurstParticles();
   clearNeighborRails();
+  pendingTrailPoint = null;
+  if (!state.isMobile) {
+    trailCloseLock = true;
+    trailPointerSeeded = false;
+    trailCloseGen += 1;
+  }
   const wasMobileTrail =
     state.isMobile && state.viewMode === "trail" && !state.aboutActive;
   state.isZoomed = false;
@@ -5136,31 +5851,53 @@ function zoomOut(options = {}) {
     .querySelectorAll(".trail-image.faded")
     .forEach((el) => el.remove());
 
+  const closeGen = trailCloseGen;
   setTimeout(() => {
     if (zoomedEl) zoomedEl.remove();
     document.querySelectorAll(".trail-image").forEach((img) => img.remove());
 
+    const releaseTrail = () => {
+      if (closeGen !== trailCloseGen) return;
+      trailCloseLock = false;
+    };
+
     if (onComplete) {
       // Ticker reopen owns the next view — don't flash grid/trail underneath
+      restoreGridAfterZoom = false;
       state.count = 0;
       state.hasMoved = false;
       state.lastX = 0;
       state.lastY = 0;
+      releaseTrail();
       onComplete();
       return;
     }
 
+    if (restoreGridAfterZoom) {
+      restoreGridAfterZoom = false;
+      releaseTrail();
+      showEqualProjectStrip({ fadeIn: true });
+      return;
+    }
+
     if (state.viewMode === "grid") {
+      releaseTrail();
       if (gridView) gridView.classList.add("active");
       if (helperText) helperText.style.opacity = "0";
     } else if (state.isMobile) {
+      releaseTrail();
       spawnMobileProjects();
     } else {
       state.count = 0;
       state.hasMoved = false;
       state.lastX = 0;
       state.lastY = 0;
-      updateHelperText();
+      warmTrailCoverCache().finally(() => {
+        if (closeGen !== trailCloseGen) return;
+        trailPointerSeeded = false;
+        releaseTrail();
+        updateHelperText();
+      });
     }
   }, 550);
 }
@@ -5183,39 +5920,18 @@ function randomEdgeDeco() {
   return out;
 }
 
-/** Edge marquees: cycle every project name, duplicated for a seamless loop. */
+/** Mobile sliders: promo first, then extra lines. Add more entries here later. */
+const MOBILE_TICKER_MESSAGES = [
+  { kind: "promo" },
+  { kind: "text", text: "click images" },
+];
+
+/** Desktop sliders: info lines only. Add more entries here later. */
+const TOP_TICKER_INFOS = [{ kind: "promo" }];
+
+/** Edge marquees: info lines duplicated for a seamless loop. */
 function initEdgeTickers() {
-  const sequence = PROJECTS.map((p, index) => ({
-    name: p.name,
-    index,
-    deco: randomEdgeDeco(),
-  })).filter((entry) => entry.name);
-  if (!sequence.length) return;
-
-  const appendProjectItem = (group, { name, index, deco }) => {
-    const item = document.createElement("button");
-    item.type = "button";
-    item.className = "edge-ticker-item";
-    item.dataset.galleryIndex = String(index);
-    item.setAttribute("aria-label", `Open ${name}`);
-    const nameEl = document.createElement("span");
-    nameEl.className = "edge-ticker-name";
-    nameEl.textContent = name;
-    item.appendChild(nameEl);
-    const decoEl = document.createElement("span");
-    decoEl.className = "edge-ticker-deco";
-    decoEl.setAttribute("aria-hidden", "true");
-    decoEl.textContent = deco;
-    item.appendChild(decoEl);
-    item.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      openFromEdgeTicker(index);
-    });
-    group.appendChild(item);
-  };
-
-  /** Deco icons filling the gap between projects and the collab promo */
+  /** Deco icons filling the gap between info lines */
   const appendDecoRun = (parent, count = 7) => {
     const run = document.createElement("span");
     run.className = "edge-ticker-deco-run";
@@ -5229,20 +5945,20 @@ function initEdgeTickers() {
     parent.appendChild(run);
   };
 
-  /** Promo between project runs, with icon runs on both sides */
-  const appendPauseWithPromo = (group) => {
+  /** Promo between project runs, with icons dividing collab text and insta */
+  const appendPauseWithPromo = (group, { trailIcons = true } = {}) => {
     const pause = document.createElement("div");
     pause.className = "edge-ticker-pause";
     pause.setAttribute("aria-hidden", "false");
 
     appendDecoRun(pause, 7);
 
-    const promo = document.createElement("span");
-    promo.className = "edge-ticker-promo";
-
     const label = document.createElement("span");
     label.className = "edge-ticker-promo-label";
-    label.textContent = "always open for collaborations —";
+    label.textContent = "always open for collaborations";
+    pause.appendChild(label);
+
+    appendDecoRun(pause, 7);
 
     const link = document.createElement("a");
     link.className = "edge-ticker-insta";
@@ -5251,10 +5967,25 @@ function initEdgeTickers() {
     link.rel = "noopener noreferrer";
     link.textContent = "insta";
     link.setAttribute("aria-label", "Open Instagram @anologii");
+    pause.appendChild(link);
 
-    promo.append(label, document.createTextNode(" "), link);
-    pause.appendChild(promo);
+    // Repeating info lines already start with a run, so a trailing run would double the gap
+    if (trailIcons) appendDecoRun(pause, 7);
+    group.appendChild(pause);
+  };
+
+  const appendMobileMessage = (group, message) => {
+    if (message?.kind === "promo") {
+      appendPauseWithPromo(group, { trailIcons: false });
+      return;
+    }
+    const pause = document.createElement("div");
+    pause.className = "edge-ticker-pause";
     appendDecoRun(pause, 7);
+    const label = document.createElement("span");
+    label.className = "edge-ticker-promo-label";
+    label.textContent = message?.text || "";
+    pause.appendChild(label);
     group.appendChild(pause);
   };
 
@@ -5265,10 +5996,13 @@ function initEdgeTickers() {
     for (let g = 0; g < 2; g++) {
       const group = document.createElement("div");
       group.className = "edge-ticker-group";
-      for (const entry of sequence) {
-        appendProjectItem(group, entry);
+      const messages = state.isMobile ? MOBILE_TICKER_MESSAGES : TOP_TICKER_INFOS;
+      // Repeat so the strip stays filled; mobile 2nd slot is the alt line
+      for (let cycle = 0; cycle < 4; cycle++) {
+        for (const message of messages) {
+          appendMobileMessage(group, message);
+        }
       }
-      appendPauseWithPromo(group);
       track.appendChild(group);
     }
   };
@@ -5277,5 +6011,6 @@ function initEdgeTickers() {
   fillTrack(document.querySelector("#edge-ticker-bottom .edge-ticker-track"));
 }
 
+edgeTickersReady = true;
 initEdgeTickers();
 window.__refreshNeonNodes?.();
